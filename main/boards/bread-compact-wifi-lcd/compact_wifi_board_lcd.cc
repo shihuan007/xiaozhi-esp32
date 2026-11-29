@@ -36,6 +36,11 @@
 // 画布圆角半径（像素）：0 为直角，16 为柔和圆角窗口
 #define MATRIX_CORNER_RADIUS   16
 
+// 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认（需唤醒词或按 BOOT 键进入聆听）
+#define KEEP_ALWAYS_LISTENING  1
+// 退回待机后自动重连聆听的等待时间（毫秒，防断网时高频重试）
+#define AUTO_LISTEN_RETRY_MS   2000
+
 // ==================== 100% 原创 200x200 (40x40灯珠) 居中发光点阵表情引擎 ====================
 namespace matrix_face {
 
@@ -79,13 +84,11 @@ public:
     }
 
     bool Init() {
-        // 200x200 帧缓冲 (78KB) 放 PSRAM，节省内部 DRAM
         fb_ = static_cast<uint16_t*>(
             heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!fb_) {
             fb_ = static_cast<uint16_t*>(malloc(kWidth * kHeight * sizeof(uint16_t)));
         }
-        // 光晕缓冲 (4.7KB) 优先分配内部 SRAM，减少 PSRAM 总线争抢
         bloom_ = static_cast<uint8_t*>(
             heap_caps_malloc(kCells * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (!bloom_) {
@@ -154,14 +157,13 @@ private:
             hot_lut_[val]      = static_cast<uint16_t>(b * b * 0.42f * 256.0f + 0.5f);
         }
 
-        const float center = (kCell - 1) * 0.5f;  // 2.0
+        const float center = (kCell - 1) * 0.5f;
         for (int sy = 0; sy < kCell; ++sy) {
             for (int sx = 0; sx < kCell; ++sx) {
                 float dx = sx - center;
                 float dy = sy - center;
                 float dist = sqrtf(dx * dx + dy * dy);
 
-                // 圆形灯珠边缘平滑衰减 + 中心高光 + 未亮灯珠暗灰底纹
                 float dot_f   = ClampF((2.25f - dist) / 0.85f, 0.0f, 1.0f);
                 float core_f  = ClampF((1.15f - dist) / 0.80f, 0.0f, 1.0f);
                 float unlit_f = ClampF((1.75f - dist) / 0.90f, 0.0f, 1.0f);
@@ -204,7 +206,6 @@ private:
 
     void DrawStyledEye(float cx, float cy, float hw, float hh, float radius,
                        float lid_cut_y, float lid_slope, uint8_t color_idx, float gain) {
-        // 半径限幅：防止眨眼高度变窄时眼睛横向缩成小圆点
         float r = fminf(radius, fminf(hw, hh));
         if (r < 0.0f) r = 0.0f;
 
@@ -231,7 +232,6 @@ private:
         }
     }
 
-    // 弯月笑眼 (^ ^)
     void DrawHappyArcEye(float cx, float cy, float span_x, float arch_h, float thickness, uint8_t color_idx, float gain) {
         int x0 = static_cast<int>(floorf(cx - span_x - 2.0f));
         int x1 = static_cast<int>(ceilf(cx + span_x + 2.0f));
@@ -254,7 +254,6 @@ private:
         }
     }
 
-    // 惊讶圆环眼 (O O)
     void DrawRingEye(float cx, float cy, float outer_r, float ring_thick, uint8_t color_idx, float gain) {
         int r_lim = static_cast<int>(ceilf(outer_r + 2.0f));
         int icx = static_cast<int>(cx + 0.5f);
@@ -276,7 +275,6 @@ private:
         }
     }
 
-    // 椭圆发光腮红 / 泪滴 / 小圆点
     void DrawSoftOval(float cx, float cy, float rx, float ry, uint8_t color_idx, float gain) {
         int x0 = static_cast<int>(floorf(cx - rx - 1.5f));
         int x1 = static_cast<int>(ceilf(cx + rx + 1.5f));
@@ -300,7 +298,7 @@ private:
                           emotion == kSad || emotion == kAngry || emotion == kLoving);
         if (can_blink) {
             if (blink_phase_ > 0.0f) {
-                blink_phase_ += dt * 7.2f;  // 单次眨眼约 0.28 秒
+                blink_phase_ += dt * 7.2f;
                 if (blink_phase_ >= 2.0f) {
                     blink_phase_ = 0.0f;
                     next_blink_t_ = time_s_ + 2.4f + Rand01() * 3.4f;
@@ -316,8 +314,18 @@ private:
             target_gaze_x_ = ClampF(gaze_hint_x, -3.5f, 3.5f);
             target_gaze_y_ = -0.5f;
         } else if (state == kDeviceStateListening) {
-            target_gaze_x_ = 0.0f;
-            target_gaze_y_ = -0.6f;
+            // 常驻聆听时保留自然眼球微扫视，让机器人显得更灵动
+            if (time_s_ >= next_saccade_t_) {
+                float r = Rand01();
+                if (r < 0.55f) {
+                    target_gaze_x_ = 0.0f;
+                    target_gaze_y_ = -0.5f;
+                } else {
+                    target_gaze_x_ = (Rand01() - 0.5f) * 4.4f;
+                    target_gaze_y_ = -0.5f + (Rand01() - 0.5f) * 1.6f;
+                }
+                next_saccade_t_ = time_s_ + 1.8f + Rand01() * 2.8f;
+            }
         } else if (emotion == kThinking) {
             target_gaze_x_ = -2.8f;
             target_gaze_y_ = -1.3f;
@@ -345,14 +353,14 @@ private:
     }
 
     uint8_t PickEyeColor(Emotion emotion, DeviceState state, int theme_color_idx) const {
-        if (emotion == kAngry)     return 5;  // 珊瑚红
-        if (emotion == kLoving)    return 2;  // 樱花粉
-        if (emotion == kSurprised) return 4;  // 琥珀金
-        if (emotion == kThinking)  return 6;  // 柔紫
-        if (emotion == kSad)       return 7;  // 冰天蓝
-        if (emotion == kHappy)     return 1;  // 暖白（配樱花粉腮红）
-        if (state == kDeviceStateListening) return 3;  // 薄荷绿
-        if (state == kDeviceStateSpeaking)  return 0;  // 亮青蓝
+        if (emotion == kAngry)     return 5;
+        if (emotion == kLoving)    return 2;
+        if (emotion == kSurprised) return 4;
+        if (emotion == kThinking)  return 6;
+        if (emotion == kSad)       return 7;
+        if (emotion == kHappy)     return 1;
+        if (state == kDeviceStateListening) return 3;
+        if (state == kDeviceStateSpeaking)  return 0;
         return static_cast<uint8_t>(theme_color_idx & 7);
     }
 
@@ -375,7 +383,6 @@ private:
             bounce_y = -fabsf(sinf(time_s_ * 5.0f)) * 1.0f;
         }
 
-        // 40x40 网格对称中心 X = 19.5
         const float lx = 11.5f + gaze_x_ + shake_x;
         const float rx = 27.5f + gaze_x_ + shake_x;
         const float cy = 16.5f + gaze_y_ + bounce_y;
@@ -445,7 +452,6 @@ private:
         }
     }
 
-    // 底部嘴型与语音/连接状态 LED 动效（第 28~36 行）
     void DrawStateOverlay(Emotion emotion, DeviceState state, uint8_t eye_color) {
         if (state == kDeviceStateSpeaking) {
             for (int i = -4; i <= 4; ++i) {
@@ -483,7 +489,6 @@ private:
         }
     }
 
-    // 5行循环 SRAM 缓冲实现 [1 4 6 4 1]/16 可分离泛光模糊 + 活跃格剔除高速渲染至 200x200 RGB565
     void RenderGlowFrame() {
         static constexpr uint8_t kK[5] = {1, 4, 6, 4, 1};
 
@@ -528,7 +533,6 @@ private:
             }
         }
 
-        // 逐灯珠合成 5x5 像素块写入 200x200 帧缓冲
         for (int r = 0; r < kRows; ++r) {
             const int base_y = r * kCell;
             for (int c = 0; c < kCols; ++c) {
@@ -578,7 +582,7 @@ private:
     uint16_t* fb_ = nullptr;
     uint8_t*  bloom_ = nullptr;
     uint8_t   grid_[kCells];
-    uint16_t  row_ring_[5][kCols * 3];  // 1.2KB 内部 SRAM 循环行缓存
+    uint16_t  row_ring_[5][kCols * 3];
 
     uint8_t  color_lut_[256][3];
     uint8_t  bright_lut_[256];
@@ -601,7 +605,7 @@ private:
 
 }  // namespace matrix_face
 
-// 继承 SpiLcdDisplay，居中挂载 200x200 发光点阵画布，保留顶部状态栏与底部字幕
+// 继承 SpiLcdDisplay，居中挂载 200x200 发光点阵画布（自动置顶+防 assets 重建清空）
 class GlowMatrixLcdDisplay : public SpiLcdDisplay {
 public:
     GlowMatrixLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
@@ -624,25 +628,25 @@ public:
         img_dsc_.data          = reinterpret_cast<const uint8_t*>(engine_.Framebuffer());
 
         DisplayLockGuard lock(this);
-        face_img_ = lv_image_create(lv_screen_active());
-        lv_image_set_src(face_img_, &img_dsc_);
-        lv_obj_set_size(face_img_, matrix_face::DotMatrixEngine::kWidth,
-                        matrix_face::DotMatrixEngine::kHeight);
-        lv_obj_align(face_img_, LV_ALIGN_CENTER, 0, MATRIX_OFFSET_Y);
-        lv_obj_set_style_radius(face_img_, MATRIX_CORNER_RADIUS, 0);
-        lv_obj_set_style_clip_corner(face_img_, true, 0);
-        lv_obj_add_flag(face_img_, LV_OBJ_FLAG_HIDDEN);  // 开机配网阶段默认先隐藏
+        CreateFaceWidgetLocked();
         last_tick_us_ = esp_timer_get_time();
-        anim_timer_ = lv_timer_create(OnAnimTimer, 66, this);  // ~15 FPS，省总线保语音流畅
+        anim_timer_ = lv_timer_create(OnAnimTimer, 66, this);  // ~15 FPS
 #endif
     }
 
     ~GlowMatrixLcdDisplay() override {
+#if LVGL_VERSION_MAJOR >= 9
+        DisplayLockGuard lock(this);
         if (anim_timer_) {
-            DisplayLockGuard lock(this);
             lv_timer_delete(anim_timer_);
             anim_timer_ = nullptr;
         }
+        if (face_img_) {
+            lv_obj_remove_event_cb(face_img_, OnFaceDeleted);
+            lv_obj_delete(face_img_);
+            face_img_ = nullptr;
+        }
+#endif
     }
 
     bool SetEmotion(const char* emotion) override {
@@ -670,6 +674,7 @@ public:
             mapped = matrix_face::kSleepy;
         }
         current_emotion_.store(static_cast<int>(mapped));
+        need_bring_front_.store(true);
         return ok;
     }
 
@@ -679,6 +684,7 @@ public:
 
     void SetMatrixEnabled(bool enabled) {
         enabled_.store(enabled);
+        need_bring_front_.store(true);
     }
 
     void SetThemeColor(int color_idx) {
@@ -686,6 +692,35 @@ public:
     }
 
 private:
+#if LVGL_VERSION_MAJOR >= 9
+    static void OnFaceDeleted(lv_event_t* e) {
+        auto* self = static_cast<GlowMatrixLcdDisplay*>(lv_event_get_user_data(e));
+        if (self) {
+            self->face_img_ = nullptr;
+            self->is_visible_ = false;
+        }
+    }
+
+    // 仅在持有 LVGL 锁时调用（构造函数已加锁，lv_timer 回调内天然已持锁）
+    void CreateFaceWidgetLocked() {
+        lv_obj_t* scr = lv_screen_active();
+        if (!scr) return;
+        face_img_ = lv_image_create(scr);
+        lv_image_set_src(face_img_, &img_dsc_);
+        lv_obj_set_size(face_img_, matrix_face::DotMatrixEngine::kWidth,
+                        matrix_face::DotMatrixEngine::kHeight);
+        lv_obj_align(face_img_, LV_ALIGN_CENTER, 0, MATRIX_OFFSET_Y);
+        lv_obj_clear_flag(face_img_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_border_width(face_img_, 0, 0);
+        lv_obj_set_style_pad_all(face_img_, 0, 0);
+        lv_obj_set_style_radius(face_img_, MATRIX_CORNER_RADIUS, 0);
+        lv_obj_set_style_clip_corner(face_img_, true, 0);
+        lv_obj_add_flag(face_img_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(face_img_, OnFaceDeleted, LV_EVENT_DELETE, this);
+        is_visible_ = false;
+    }
+#endif
+
     static void OnAnimTimer(lv_timer_t* timer) {
         auto* self = static_cast<GlowMatrixLcdDisplay*>(lv_timer_get_user_data(timer));
         if (self) self->UpdateFrame();
@@ -693,10 +728,18 @@ private:
 
     void UpdateFrame() {
 #if LVGL_VERSION_MAJOR >= 9
+        // 如果 assets.bin 切换主题时重建了屏幕或清除了控件，自动在当前活动屏重建点阵层
+        if (!face_img_ || lv_obj_get_parent(face_img_) != lv_screen_active()) {
+            if (face_img_) {
+                lv_obj_remove_event_cb(face_img_, OnFaceDeleted);
+                lv_obj_delete(face_img_);
+                face_img_ = nullptr;
+            }
+            CreateFaceWidgetLocked();
+        }
         if (!face_img_) return;
 
         DeviceState state = Application::GetInstance().GetDeviceState();
-        // 仅在待机、聆听、说话、连接态显示点阵表情；开机/配网/激活码/OTA 升级自动隐藏不遮挡
         bool should_show = enabled_.load() && (
             state == kDeviceStateIdle ||
             state == kDeviceStateListening ||
@@ -713,8 +756,9 @@ private:
             return;
         }
 
-        if (!is_visible_) {
+        if (!is_visible_ || need_bring_front_.exchange(false)) {
             lv_obj_remove_flag(face_img_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(face_img_);  // 确保点阵画布位于原生表情图层上方，不被 assets 界面盖住
             is_visible_ = true;
         }
 
@@ -741,13 +785,14 @@ private:
     std::atomic<int>  current_emotion_{static_cast<int>(matrix_face::kNeutral)};
     std::atomic<int>  gaze_hint_milli_{0};
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> need_bring_front_{true};
     std::atomic<int>  theme_color_{0};
 };
 
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
+static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 
 // ==================== 4舵机错峰 + 5/6号双齿轮履带【同步驱动】+ 头部三路传感器模块 ====================
-// 6台舵机引脚（对应扩展板背面 14 / 13 / 12 / 11 / 10 / 9 焊点）
 #define SERVO_PAN_GPIO         GPIO_NUM_14   // 1号舵机: 头部左右摇头 (head_lr)
 #define SERVO_TILT_GPIO        GPIO_NUM_13   // 2号舵机: 头部上下点头 (head_ud)
 #define SERVO_LEFT_ARM_GPIO    GPIO_NUM_12   // 3号舵机: 左手挥臂 (left_hand)
@@ -755,10 +800,9 @@ static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
 #define SERVO_LEFT_GEAR_GPIO   GPIO_NUM_10   // 5号舵机: 左侧齿轮履带 (left_gear)
 #define SERVO_RIGHT_GEAR_GPIO  GPIO_NUM_9    // 6号舵机: 右侧齿轮履带 (right_gear)
 
-// 头部三路传感器引脚（对应扩展板背面 8 / 17 / 18 焊点，零冲突）：
-#define SENSOR_TOUCH_GPIO      GPIO_NUM_8    // 头顶 TTP223 触摸模块 (焊在背面 8 号脚, 高电平触发)
-#define SENSOR_IR_LEFT_GPIO    GPIO_NUM_17   // 头部左侧红外避障模块 (焊在背面 17 号脚, 低电平触发)
-#define SENSOR_IR_RIGHT_GPIO   GPIO_NUM_18   // 头部右侧红外避障模块 (焊在背面 18 号脚, 低电平触发)
+#define SENSOR_TOUCH_GPIO      GPIO_NUM_8    // 头顶 TTP223 触摸模块 (高电平触发)
+#define SENSOR_IR_LEFT_GPIO    GPIO_NUM_17   // 头部左侧红外避障模块 (低电平触发)
+#define SENSOR_IR_RIGHT_GPIO   GPIO_NUM_18   // 头部右侧红外避障模块 (低电平触发)
 
 #define SERVO_UPPER_NUM        4
 #define SERVO_TOTAL_NUM        6
@@ -839,10 +883,8 @@ static void SetGearTrackSync(int delta_deg, int turn_mode = 0) {
 }
 
 static void StaggeredServoTask(void* arg) {
-    // 1. 开机先静默等待 3 秒，确保 WiFi 配网热点 (192.168.4.1) 和 Application 主循环完全启动！
     vTaskDelay(pdMS_TO_TICKS(3000));
 
-    // 2. 在后台任务中错峰归中舵机，绝不阻塞主线程和 Web 配网服务器
     for (int i = 0; i < SERVO_TOTAL_NUM; i++) {
         ServoWriteAngle(i, 90);
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -854,14 +896,34 @@ static void StaggeredServoTask(void* arg) {
     bool gears_sync_active = false;
     int cooldown_ticks = 0;
     int auto_reset_ticks = 0;
+    int idle_listen_ticks = 0;
+    constexpr int kAutoListenTicks = AUTO_LISTEN_RETRY_MS / SERVO_STEP_MS;
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(SERVO_STEP_MS));
 
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateStarting ||
-            Application::GetInstance().GetDeviceState() == kDeviceStateWifiConfiguring) {
+        DeviceState cur_state = Application::GetInstance().GetDeviceState();
+        if (cur_state == kDeviceStateStarting ||
+            cur_state == kDeviceStateWifiConfiguring) {
+            idle_listen_ticks = 0;
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
+        }
+
+        // 开机常驻聆听守卫：只要回到 Idle 待机态满 2 秒，自动拉起聆听防止休眠
+        if (g_keep_listening.load() && cur_state == kDeviceStateIdle) {
+            idle_listen_ticks++;
+            if (idle_listen_ticks >= kAutoListenTicks) {
+                idle_listen_ticks = 0;
+                Application::GetInstance().Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.ToggleChatState();
+                    }
+                });
+            }
+        } else {
+            idle_listen_ticks = 0;
         }
 
         if (active_upper_idx == -1 && !gears_sync_active) {
@@ -932,8 +994,8 @@ static void StaggeredServoTask(void* arg) {
             continue;
         }
 
-        // 仅在 Idle 待机状态下检测摸头与左右红外避障
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        // 待机和常驻聆听状态下均响应摸头与左右红外避障
+        if (cur_state != kDeviceStateIdle && cur_state != kDeviceStateListening) {
             continue;
         }
 
@@ -1045,7 +1107,6 @@ static void InitStaggeredServosAndSensors() {
     timer_conf.clk_cfg = LEDC_AUTO_CLK;
     ledc_timer_config(&timer_conf);
 
-    // 仅注册通道，耗时 0ms（归中动作已移至 StaggeredServoTask 后台任务）
     for (int i = 0; i < SERVO_TOTAL_NUM; i++) {
         ledc_channel_config_t ch_conf = {};
         ch_conf.gpio_num = g_servos[i].pin;
@@ -1094,7 +1155,16 @@ static void InitStaggeredServosAndSensors() {
             return true;
         });
 
-    // 以最低优先级 (2) 启动后台任务，绝不抢占 WiFi 配网与语音线程
+    McpServer::GetInstance().AddTool("self.system.set_always_listen",
+        "控制机器人是否保持常驻聆听不休眠。enabled(1=保持常驻聆听不休眠, 0=允许休眠待机)。",
+        PropertyList({
+            Property("enabled", kPropertyTypeInteger, 1, 0, 1)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            g_keep_listening.store(properties["enabled"].value<int>() != 0);
+            return true;
+        });
+
     xTaskCreate(StaggeredServoTask, "servo_stagger", 4096, nullptr, 2, nullptr);
 }
 
@@ -1213,7 +1283,7 @@ private:
     }
 
     void InitializeTools() {
-        // static LampController lamp(LAMP_GPIO); // 注释掉示例测试灯，释放 GPIO 18 给右侧红外避障模块
+        // static LampController lamp(LAMP_GPIO); // 释放 GPIO 18 给右侧红外避障模块
     }
 
 public:
@@ -1228,10 +1298,8 @@ public:
             GetBacklight()->RestoreBrightness();
         }
 
-        // 1. 零延时注册舵机与传感器通道（实际归中在后台 3 秒后执行）
         InitStaggeredServosAndSensors();
 
-        // 2. 注册预设动作工具（含底部双齿轮履带同步前进/后退/转向）
         McpServer::GetInstance().AddTool("self.servo.do_action",
             "控制机器人做出连贯肢体与底盘履带同步动作。action_type取值："
             "1=点头, 2=摇头, 3=举左手, 4=举右手, 5=双手欢呼, "
