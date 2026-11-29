@@ -708,7 +708,7 @@ private:
 
     static bool IsBrightBg(lv_obj_t* obj) {
         if (!obj) return false;
-        lv_color_t c = lv_obj_get_style_bg_color(obj, 0);
+        lv_color_t c = lv_obj_get_style_bg_color(obj, LV_PART_MAIN);
         return (c.red > 20 || c.green > 20 || c.blue > 20);
     }
 
@@ -717,9 +717,9 @@ private:
         if (!obj || obj == face_img_) return;
         const lv_color_t black = lv_color_hex(0x000000);
         const lv_color_t white = lv_color_hex(0xFFFFFF);
-        lv_obj_set_style_bg_color(obj, black, 0);
-        lv_obj_set_style_border_color(obj, black, 0);
-        lv_obj_set_style_text_color(obj, white, 0);
+        lv_obj_set_style_bg_color(obj, black, LV_PART_MAIN);
+        lv_obj_set_style_border_color(obj, black, LV_PART_MAIN);
+        lv_obj_set_style_text_color(obj, white, LV_PART_MAIN);
 
         uint32_t cnt = lv_obj_get_child_count(obj);
         for (uint32_t i = 0; i < cnt; ++i) {
@@ -729,7 +729,7 @@ private:
 
     void ApplyDarkThemeRootLocked(lv_obj_t* scr) {
         if (!scr) return;
-        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
         ApplyDarkThemeRecursiveLocked(scr);
         last_child_count_ = lv_obj_get_child_count(scr);
     }
@@ -742,11 +742,11 @@ private:
         lv_obj_set_size(face_img_, matrix_face::DotMatrixEngine::kWidth,
                         matrix_face::DotMatrixEngine::kHeight);
         lv_obj_align(face_img_, LV_ALIGN_CENTER, 0, MATRIX_OFFSET_Y);
-        lv_obj_clear_flag(face_img_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_border_width(face_img_, 0, 0);
-        lv_obj_set_style_pad_all(face_img_, 0, 0);
-        lv_obj_set_style_radius(face_img_, MATRIX_CORNER_RADIUS, 0);
-        lv_obj_set_style_clip_corner(face_img_, true, 0);
+        lv_obj_remove_flag(face_img_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_border_width(face_img_, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(face_img_, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(face_img_, MATRIX_CORNER_RADIUS, LV_PART_MAIN);
+        lv_obj_set_style_clip_corner(face_img_, true, LV_PART_MAIN);
         lv_obj_add_flag(face_img_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(face_img_, OnFaceDeleted, LV_EVENT_DELETE, this);
         is_visible_ = false;
