@@ -29,19 +29,19 @@
 
 #define TAG "CompactWifiBoardLCD"
 
-// 如果烧录后发现点阵颜色红蓝错乱或发花，把此项改为 1 重新编译即可
+// 实拍已验证颜色正常，保持 0 即可
 #define MATRIX_SWAP_RGB565     0
-// 200x200 居中画布垂直偏移（像素）：负值上移留给底部字幕，正值下移留给顶部状态栏
-#define MATRIX_OFFSET_Y        0
-// 画布圆角半径（像素）：0 为直角，16 为柔和圆角窗口
-#define MATRIX_CORNER_RADIUS   16
+// 200x150 画布垂直偏移（像素）：-4 表示顶部留 41px 给状态栏，底部留 49px 给字幕
+#define MATRIX_OFFSET_Y        -4
+// 画布圆角半径（像素）
+#define MATRIX_CORNER_RADIUS   12
 
-// 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认（需唤醒词或按 BOOT 键进入聆听）
+// 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认待机
 #define KEEP_ALWAYS_LISTENING  1
-// 退回待机后自动重连聆听的等待时间（毫秒，防断网时高频重试）
+// 退回待机后自动重连聆听的等待时间（毫秒）
 #define AUTO_LISTEN_RETRY_MS   2000
 
-// ==================== 100% 原创 200x200 (40x40灯珠) 居中发光点阵表情引擎 ====================
+// ==================== 100% 原创 200x150 (40x30灯珠) 宽屏发光点阵表情引擎 ====================
 namespace matrix_face {
 
 enum Emotion : int {
@@ -71,12 +71,12 @@ constexpr uint8_t kPalette[8][3] = {
 
 class DotMatrixEngine {
 public:
-    static constexpr int kCols = 40;
-    static constexpr int kRows = 40;
-    static constexpr int kCell = 5;
+    static constexpr int kCols   = 40;
+    static constexpr int kRows   = 30;
+    static constexpr int kCell   = 5;
     static constexpr int kWidth  = kCols * kCell;  // 200px
-    static constexpr int kHeight = kRows * kCell;  // 200px
-    static constexpr int kCells  = kCols * kRows;  // 1600颗灯珠
+    static constexpr int kHeight = kRows * kCell;  // 150px
+    static constexpr int kCells  = kCols * kRows;  // 1200颗灯珠
 
     ~DotMatrixEngine() {
         if (fb_) free(fb_);
@@ -84,11 +84,13 @@ public:
     }
 
     bool Init() {
+        // 200x150 帧缓冲 (58.6KB) 放 PSRAM
         fb_ = static_cast<uint16_t*>(
             heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!fb_) {
             fb_ = static_cast<uint16_t*>(malloc(kWidth * kHeight * sizeof(uint16_t)));
         }
+        // 光晕缓冲 (3.5KB) 放内部 SRAM
         bloom_ = static_cast<uint8_t*>(
             heap_caps_malloc(kCells * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (!bloom_) {
@@ -166,17 +168,18 @@ private:
 
                 float dot_f   = ClampF((2.25f - dist) / 0.85f, 0.0f, 1.0f);
                 float core_f  = ClampF((1.15f - dist) / 0.80f, 0.0f, 1.0f);
-                float unlit_f = ClampF((1.75f - dist) / 0.90f, 0.0f, 1.0f);
-                float halo_f  = 0.82f * (1.0f - 0.55f * dot_f);
+                float unlit_f = ClampF((1.65f - dist) / 0.85f, 0.0f, 1.0f);
+                float halo_f  = 0.80f * (1.0f - 0.55f * dot_f);
 
                 dot_w_[sy][sx]   = static_cast<uint16_t>(dot_f * 256.0f + 0.5f);
                 core_w_[sy][sx]  = static_cast<uint16_t>(core_f * 256.0f + 0.5f);
                 unlit_w_[sy][sx] = static_cast<uint16_t>(unlit_f * 256.0f + 0.5f);
                 halo_w_[sy][sx]  = static_cast<uint16_t>(halo_f * 256.0f + 0.5f);
 
-                uint8_t ur = static_cast<uint8_t>(4 + 16 * unlit_f);
-                uint8_t ug = static_cast<uint8_t>(5 + 17 * unlit_f);
-                uint8_t ub = static_cast<uint8_t>(8 + 20 * unlit_f);
+                // 纯黑间隙 + 极微暗灰灯珠底纹，与外部黑底屏幕自然融合
+                uint8_t ur = static_cast<uint8_t>(16 * unlit_f);
+                uint8_t ug = static_cast<uint8_t>(18 * unlit_f);
+                uint8_t ub = static_cast<uint8_t>(22 * unlit_f);
                 unlit_tile_[sy][sx] = PackRgb565(ur, ug, ub);
             }
         }
@@ -265,7 +268,7 @@ private:
                 float dist = sqrtf(dx * dx + dy * dy);
                 float d_ring = fabsf(dist - (outer_r - ring_thick * 0.5f)) - ring_thick * 0.5f;
                 float cov = ClampF(0.75f - d_ring, 0.0f, 1.0f);
-                float d_pupil = dist - 1.3f;
+                float d_pupil = dist - 1.2f;
                 float cov_p = ClampF(0.75f - d_pupil, 0.0f, 1.0f) * 0.85f;
                 float m = cov > cov_p ? cov : cov_p;
                 if (m > 0.02f) {
@@ -311,38 +314,37 @@ private:
         }
 
         if (fabsf(gaze_hint_x) > 0.1f) {
-            target_gaze_x_ = ClampF(gaze_hint_x, -3.5f, 3.5f);
-            target_gaze_y_ = -0.5f;
+            target_gaze_x_ = ClampF(gaze_hint_x, -3.2f, 3.2f);
+            target_gaze_y_ = -0.3f;
         } else if (state == kDeviceStateListening) {
-            // 常驻聆听时保留自然眼球微扫视，让机器人显得更灵动
             if (time_s_ >= next_saccade_t_) {
                 float r = Rand01();
                 if (r < 0.55f) {
                     target_gaze_x_ = 0.0f;
-                    target_gaze_y_ = -0.5f;
+                    target_gaze_y_ = -0.3f;
                 } else {
                     target_gaze_x_ = (Rand01() - 0.5f) * 4.4f;
-                    target_gaze_y_ = -0.5f + (Rand01() - 0.5f) * 1.6f;
+                    target_gaze_y_ = -0.3f + (Rand01() - 0.5f) * 1.2f;
                 }
                 next_saccade_t_ = time_s_ + 1.8f + Rand01() * 2.8f;
             }
         } else if (emotion == kThinking) {
             target_gaze_x_ = -2.8f;
-            target_gaze_y_ = -1.3f;
+            target_gaze_y_ = -0.9f;
         } else if (emotion == kCool) {
             target_gaze_x_ = 2.6f;
             target_gaze_y_ = 0.0f;
         } else if (emotion == kSad) {
             target_gaze_x_ = 0.0f;
-            target_gaze_y_ = 2.0f;
+            target_gaze_y_ = 1.4f;
         } else if (time_s_ >= next_saccade_t_) {
             float r = Rand01();
             if (r < 0.45f) {
                 target_gaze_x_ = 0.0f;
                 target_gaze_y_ = 0.0f;
             } else {
-                target_gaze_x_ = (Rand01() - 0.5f) * 4.8f;
-                target_gaze_y_ = (Rand01() - 0.5f) * 2.0f;
+                target_gaze_x_ = (Rand01() - 0.5f) * 4.6f;
+                target_gaze_y_ = (Rand01() - 0.5f) * 1.5f;
             }
             next_saccade_t_ = time_s_ + 1.6f + Rand01() * 2.6f;
         }
@@ -378,114 +380,116 @@ private:
             shake_x = sinf(time_s_ * 34.0f) * 0.6f;
         }
         if (state == kDeviceStateSpeaking) {
-            bounce_y = -fabsf(sinf(time_s_ * 7.5f)) * 0.9f;
+            bounce_y = -fabsf(sinf(time_s_ * 7.5f)) * 0.7f;
         } else if (emotion == kHappy) {
-            bounce_y = -fabsf(sinf(time_s_ * 5.0f)) * 1.0f;
+            bounce_y = -fabsf(sinf(time_s_ * 5.0f)) * 0.8f;
         }
 
+        // 40x30 宽屏网格中心 X = 19.5, 眼部中心 Y = 11.8
         const float lx = 11.5f + gaze_x_ + shake_x;
         const float rx = 27.5f + gaze_x_ + shake_x;
-        const float cy = 16.5f + gaze_y_ + bounce_y;
+        const float cy = 11.8f + gaze_y_ + bounce_y;
 
         switch (emotion) {
             case kHappy:
-                DrawHappyArcEye(lx, cy + 1.0f, 4.5f, 3.6f, 1.15f, eye_color, 1.0f);
-                DrawHappyArcEye(rx, cy + 1.0f, 4.5f, 3.6f, 1.15f, eye_color, 1.0f);
-                DrawSoftOval(6.2f  + gaze_x_ * 0.35f, 23.5f + bounce_y * 0.5f, 2.5f, 1.4f, 2, 0.78f);
-                DrawSoftOval(32.8f + gaze_x_ * 0.35f, 23.5f + bounce_y * 0.5f, 2.5f, 1.4f, 2, 0.78f);
+                DrawHappyArcEye(lx, cy + 0.8f, 4.5f, 3.2f, 1.15f, eye_color, 1.0f);
+                DrawHappyArcEye(rx, cy + 0.8f, 4.5f, 3.2f, 1.15f, eye_color, 1.0f);
+                DrawSoftOval(6.2f  + gaze_x_ * 0.35f, 18.0f + bounce_y * 0.5f, 2.4f, 1.2f, 2, 0.78f);
+                DrawSoftOval(32.8f + gaze_x_ * 0.35f, 18.0f + bounce_y * 0.5f, 2.4f, 1.2f, 2, 0.78f);
                 break;
 
             case kLoving:
-                DrawHappyArcEye(lx, cy + 0.7f, 4.6f, 4.0f, 1.25f, 2, 1.0f);
-                DrawHappyArcEye(rx, cy + 0.7f, 4.6f, 4.0f, 1.25f, 2, 1.0f);
-                DrawSoftOval(6.8f,  23.8f, 2.7f, 1.6f, 2, 0.85f * breath);
-                DrawSoftOval(32.2f, 23.8f, 2.7f, 1.6f, 2, 0.85f * breath);
+                DrawHappyArcEye(lx, cy + 0.6f, 4.6f, 3.5f, 1.20f, 2, 1.0f);
+                DrawHappyArcEye(rx, cy + 0.6f, 4.6f, 3.5f, 1.20f, 2, 1.0f);
+                DrawSoftOval(6.8f,  18.2f, 2.6f, 1.3f, 2, 0.85f * breath);
+                DrawSoftOval(32.2f, 18.2f, 2.6f, 1.3f, 2, 0.85f * breath);
                 break;
 
             case kWinking:
-                DrawStyledEye(lx, cy, 4.6f, 6.2f * open_ratio, 2.3f, -30.0f, 0.0f, eye_color, breath);
-                DrawHappyArcEye(rx, cy + 0.8f, 4.5f, 3.3f, 1.15f, eye_color, 1.0f);
-                DrawSoftOval(32.5f, 23.5f, 2.2f, 1.3f, 2, 0.7f);
+                DrawStyledEye(lx, cy, 4.6f, 5.4f * open_ratio, 2.2f, -30.0f, 0.0f, eye_color, breath);
+                DrawHappyArcEye(rx, cy + 0.7f, 4.5f, 3.0f, 1.15f, eye_color, 1.0f);
+                DrawSoftOval(32.5f, 18.0f, 2.1f, 1.1f, 2, 0.7f);
                 break;
 
             case kSurprised:
-                DrawRingEye(lx, cy - 0.4f, 5.2f, 1.9f, eye_color, 1.0f);
-                DrawRingEye(rx, cy - 0.4f, 5.2f, 1.9f, eye_color, 1.0f);
+                DrawRingEye(lx, cy - 0.3f, 4.8f, 1.8f, eye_color, 1.0f);
+                DrawRingEye(rx, cy - 0.3f, 4.8f, 1.8f, eye_color, 1.0f);
                 break;
 
             case kThinking:
-                DrawStyledEye(lx, cy - 0.6f, 4.6f, 6.0f * open_ratio, 2.3f, -30.0f, 0.0f, eye_color, breath);
-                DrawStyledEye(rx, cy + 0.8f, 4.1f, 3.8f * open_ratio, 1.8f, -30.0f, 0.0f, eye_color, breath);
+                DrawStyledEye(lx, cy - 0.5f, 4.6f, 5.3f * open_ratio, 2.2f, -30.0f, 0.0f, eye_color, breath);
+                DrawStyledEye(rx, cy + 0.6f, 4.0f, 3.4f * open_ratio, 1.7f, -30.0f, 0.0f, eye_color, breath);
                 break;
 
             case kCool:
-                DrawStyledEye(lx, cy + 0.4f, 5.2f, 4.2f * open_ratio, 1.7f, -1.8f,  0.16f, eye_color, 1.0f);
-                DrawStyledEye(rx, cy + 0.4f, 5.2f, 4.2f * open_ratio, 1.7f, -1.8f, -0.16f, eye_color, 1.0f);
+                DrawStyledEye(lx, cy + 0.3f, 5.2f, 3.9f * open_ratio, 1.6f, -1.6f,  0.16f, eye_color, 1.0f);
+                DrawStyledEye(rx, cy + 0.3f, 5.2f, 3.9f * open_ratio, 1.6f, -1.6f, -0.16f, eye_color, 1.0f);
                 break;
 
             case kAngry:
-                DrawStyledEye(lx, cy, 4.8f, 5.4f * open_ratio, 1.8f, -1.5f,  0.52f, eye_color, 1.0f);
-                DrawStyledEye(rx, cy, 4.8f, 5.4f * open_ratio, 1.8f, -1.5f, -0.52f, eye_color, 1.0f);
+                DrawStyledEye(lx, cy, 4.8f, 4.8f * open_ratio, 1.7f, -1.3f,  0.50f, eye_color, 1.0f);
+                DrawStyledEye(rx, cy, 4.8f, 4.8f * open_ratio, 1.7f, -1.3f, -0.50f, eye_color, 1.0f);
                 break;
 
             case kSad: {
-                DrawStyledEye(lx, cy + 0.8f, 4.6f, 5.1f * open_ratio, 2.0f, -1.3f, -0.45f, eye_color, 0.9f);
-                DrawStyledEye(rx, cy + 0.8f, 4.6f, 5.1f * open_ratio, 2.0f, -1.3f,  0.45f, eye_color, 0.9f);
-                float tear_y = 22.8f + fmodf(time_s_ * 4.2f, 6.0f);
-                DrawSoftOval(lx - 1.6f, tear_y, 1.0f, 1.3f, 0, 0.85f);
+                DrawStyledEye(lx, cy + 0.6f, 4.6f, 4.5f * open_ratio, 1.9f, -1.1f, -0.45f, eye_color, 0.9f);
+                DrawStyledEye(rx, cy + 0.6f, 4.6f, 4.5f * open_ratio, 1.9f, -1.1f,  0.45f, eye_color, 0.9f);
+                float tear_y = 17.4f + fmodf(time_s_ * 3.8f, 5.2f);
+                DrawSoftOval(lx - 1.6f, tear_y, 0.95f, 1.2f, 0, 0.85f);
                 break;
             }
 
             case kSleepy:
-                DrawStyledEye(lx, cy + 1.8f, 4.8f, 1.4f, 0.9f, -30.0f, 0.0f, 6, 0.55f + 0.25f * sinf(time_s_ * 1.4f));
-                DrawStyledEye(rx, cy + 1.8f, 4.8f, 1.4f, 0.9f, -30.0f, 0.0f, 6, 0.55f + 0.25f * sinf(time_s_ * 1.4f));
+                DrawStyledEye(lx, cy + 1.4f, 4.8f, 1.3f, 0.8f, -30.0f, 0.0f, 6, 0.55f + 0.25f * sinf(time_s_ * 1.4f));
+                DrawStyledEye(rx, cy + 1.4f, 4.8f, 1.3f, 0.8f, -30.0f, 0.0f, 6, 0.55f + 0.25f * sinf(time_s_ * 1.4f));
                 break;
 
             case kNeutral:
             default: {
-                float hh = (state == kDeviceStateListening) ? 6.8f : 6.0f;
-                float hw = (state == kDeviceStateListening) ? 4.9f : 4.5f;
-                DrawStyledEye(lx, cy, hw, hh * open_ratio, 2.3f, -30.0f, 0.0f, eye_color, breath);
-                DrawStyledEye(rx, cy, hw, hh * open_ratio, 2.3f, -30.0f, 0.0f, eye_color, breath);
+                float hh = (state == kDeviceStateListening) ? 5.8f : 5.3f;
+                float hw = (state == kDeviceStateListening) ? 4.9f : 4.6f;
+                DrawStyledEye(lx, cy, hw, hh * open_ratio, 2.2f, -30.0f, 0.0f, eye_color, breath);
+                DrawStyledEye(rx, cy, hw, hh * open_ratio, 2.2f, -30.0f, 0.0f, eye_color, breath);
                 break;
             }
         }
     }
 
+    // 底部嘴型与语音/连接状态 LED 动效（第 21~27 行）
     void DrawStateOverlay(Emotion emotion, DeviceState state, uint8_t eye_color) {
         if (state == kDeviceStateSpeaking) {
             for (int i = -4; i <= 4; ++i) {
                 float env = 1.0f - fabsf(static_cast<float>(i)) * 0.16f;
                 float wave = 0.5f + 0.5f * sinf(time_s_ * 14.0f + i * 0.95f) * cosf(time_s_ * 5.5f - i * 0.4f);
-                int half_h = static_cast<int>(0.8f + env * wave * 2.8f);
+                int half_h = static_cast<int>(0.6f + env * wave * 2.1f);
                 int x = 20 + i * 2;
                 for (int dy = -half_h; dy <= half_h; ++dy) {
-                    PlotCell(x, 32 + dy, eye_color, 0.95f);
+                    PlotCell(x, 24 + dy, eye_color, 0.95f);
                 }
             }
         } else if (state == kDeviceStateListening) {
             for (int i = -3; i <= 3; ++i) {
                 float wave = 0.35f + 0.65f * (0.5f + 0.5f * sinf(time_s_ * 8.0f + i * 0.85f));
-                int h = static_cast<int>(1.0f + wave * 2.6f);
+                int h = static_cast<int>(1.0f + wave * 2.3f);
                 int x = 20 + i * 3;
                 for (int k = 0; k < h; ++k) {
-                    PlotCell(x, 35 - k, 3, 0.92f);
+                    PlotCell(x, 26 - k, 3, 0.92f);
                 }
             }
         } else if (state == kDeviceStateConnecting) {
             int active_dot = static_cast<int>(time_s_ * 5.5f) % 5;
             for (int i = 0; i < 5; ++i) {
                 float lvl = (i == active_dot) ? 1.0f : 0.25f;
-                DrawSoftOval(11.5f + i * 4.0f, 32.0f, 1.1f, 1.1f, 0, lvl);
+                DrawSoftOval(11.5f + i * 4.0f, 24.5f, 1.0f, 1.0f, 0, lvl);
             }
         } else if (emotion == kHappy || emotion == kLoving) {
             for (int x = 16; x <= 23; ++x) {
                 float nx = (static_cast<float>(x) - 19.5f) / 3.5f;
-                float y = 30.2f - 1.5f * nx * nx;
+                float y = 24.2f - 1.3f * nx * nx;
                 PlotCell(x, static_cast<int>(y + 0.5f), 2, 0.92f);
             }
         } else if (emotion == kSurprised) {
-            DrawRingEye(19.5f, 30.5f, 2.3f, 1.0f, 4, 0.9f);
+            DrawRingEye(19.5f, 23.8f, 2.0f, 0.9f, 4, 0.9f);
         }
     }
 
@@ -565,9 +569,9 @@ private:
                         const uint16_t cw = static_cast<uint16_t>((core_w_[sy][sx] * hot_gain) >> 8);
                         const uint16_t uw = static_cast<uint16_t>((unlit_w_[sy][sx] * dark_gain) >> 8);
 
-                        uint32_t pr = ((lr * dw) >> 8) + ((255 * cw) >> 8) + ((br * hw) >> 8) + ((18 * uw) >> 8) + 4;
-                        uint32_t pg = ((lg * dw) >> 8) + ((250 * cw) >> 8) + ((bg * hw) >> 8) + ((20 * uw) >> 8) + 5;
-                        uint32_t pb = ((lb * dw) >> 8) + ((240 * cw) >> 8) + ((bb * hw) >> 8) + ((24 * uw) >> 8) + 7;
+                        uint32_t pr = ((lr * dw) >> 8) + ((255 * cw) >> 8) + ((br * hw) >> 8) + ((16 * uw) >> 8);
+                        uint32_t pg = ((lg * dw) >> 8) + ((250 * cw) >> 8) + ((bg * hw) >> 8) + ((18 * uw) >> 8);
+                        uint32_t pb = ((lb * dw) >> 8) + ((240 * cw) >> 8) + ((bb * hw) >> 8) + ((22 * uw) >> 8);
 
                         if (pr > 255) pr = 255;
                         if (pg > 255) pg = 255;
@@ -605,7 +609,7 @@ private:
 
 }  // namespace matrix_face
 
-// 继承 SpiLcdDisplay，居中挂载 200x200 发光点阵画布（自动置顶+防 assets 重建清空）
+// 继承 SpiLcdDisplay：强制全局黑底白字 + 居中 200x150 宽屏点阵，上下文字完全零遮挡
 class GlowMatrixLcdDisplay : public SpiLcdDisplay {
 public:
     GlowMatrixLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
@@ -629,6 +633,7 @@ public:
 
         DisplayLockGuard lock(this);
         CreateFaceWidgetLocked();
+        ApplyDarkThemeRootLocked(lv_screen_active());
         last_tick_us_ = esp_timer_get_time();
         anim_timer_ = lv_timer_create(OnAnimTimer, 66, this);  // ~15 FPS
 #endif
@@ -701,7 +706,34 @@ private:
         }
     }
 
-    // 仅在持有 LVGL 锁时调用（构造函数已加锁，lv_timer 回调内天然已持锁）
+    static bool IsBrightBg(lv_obj_t* obj) {
+        if (!obj) return false;
+        lv_color_t c = lv_obj_get_style_bg_color(obj, 0);
+        return (c.red > 20 || c.green > 20 || c.blue > 20);
+    }
+
+    // 递归将原生状态栏、容器和字幕全部切换为纯黑底白字（跳过点阵画布）
+    void ApplyDarkThemeRecursiveLocked(lv_obj_t* obj) {
+        if (!obj || obj == face_img_) return;
+        const lv_color_t black = lv_color_hex(0x000000);
+        const lv_color_t white = lv_color_hex(0xFFFFFF);
+        lv_obj_set_style_bg_color(obj, black, 0);
+        lv_obj_set_style_border_color(obj, black, 0);
+        lv_obj_set_style_text_color(obj, white, 0);
+
+        uint32_t cnt = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            ApplyDarkThemeRecursiveLocked(lv_obj_get_child(obj, static_cast<int32_t>(i)));
+        }
+    }
+
+    void ApplyDarkThemeRootLocked(lv_obj_t* scr) {
+        if (!scr) return;
+        lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+        ApplyDarkThemeRecursiveLocked(scr);
+        last_child_count_ = lv_obj_get_child_count(scr);
+    }
+
     void CreateFaceWidgetLocked() {
         lv_obj_t* scr = lv_screen_active();
         if (!scr) return;
@@ -728,18 +760,33 @@ private:
 
     void UpdateFrame() {
 #if LVGL_VERSION_MAJOR >= 9
-        // 如果 assets.bin 切换主题时重建了屏幕或清除了控件，自动在当前活动屏重建点阵层
-        if (!face_img_ || lv_obj_get_parent(face_img_) != lv_screen_active()) {
+        lv_obj_t* scr = lv_screen_active();
+        if (!scr) return;
+
+        bool recreated = false;
+        if (!face_img_ || lv_obj_get_parent(face_img_) != scr) {
             if (face_img_) {
                 lv_obj_remove_event_cb(face_img_, OnFaceDeleted);
                 lv_obj_delete(face_img_);
                 face_img_ = nullptr;
             }
             CreateFaceWidgetLocked();
+            recreated = true;
         }
         if (!face_img_) return;
 
+        // 自动检测：若 assets.bin 切换回浅色白底或新增子控件，立即重刷黑底白字
+        lv_obj_t* first_child = lv_obj_get_child(scr, 0);
+        if (first_child == face_img_) first_child = lv_obj_get_child(scr, 1);
+        uint32_t cur_children = lv_obj_get_child_count(scr);
         DeviceState state = Application::GetInstance().GetDeviceState();
+
+        if (recreated || cur_children != last_child_count_ || state != last_state_ ||
+            IsBrightBg(scr) || IsBrightBg(first_child)) {
+            ApplyDarkThemeRootLocked(scr);
+            last_state_ = state;
+        }
+
         bool should_show = enabled_.load() && (
             state == kDeviceStateIdle ||
             state == kDeviceStateListening ||
@@ -758,7 +805,7 @@ private:
 
         if (!is_visible_ || need_bring_front_.exchange(false)) {
             lv_obj_remove_flag(face_img_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(face_img_);  // 确保点阵画布位于原生表情图层上方，不被 assets 界面盖住
+            lv_obj_move_foreground(face_img_);
             is_visible_ = true;
         }
 
@@ -780,6 +827,8 @@ private:
     lv_obj_t*   face_img_ = nullptr;
     lv_timer_t* anim_timer_ = nullptr;
     int64_t     last_tick_us_ = 0;
+    uint32_t    last_child_count_ = 0;
+    DeviceState last_state_ = kDeviceStateUnknown;
     bool        is_visible_ = false;
 
     std::atomic<int>  current_emotion_{static_cast<int>(matrix_face::kNeutral)};
@@ -994,7 +1043,6 @@ static void StaggeredServoTask(void* arg) {
             continue;
         }
 
-        // 待机和常驻聆听状态下均响应摸头与左右红外避障
         if (cur_state != kDeviceStateIdle && cur_state != kDeviceStateListening) {
             continue;
         }
@@ -1058,7 +1106,7 @@ static void StaggeredServoTask(void* arg) {
                 SetServoTargetSafe(0, 135);
                 SetGearTrackSync(45, 2);
                 auto_reset_ticks = 75;
-                if (g_matrix_display) g_matrix_display->SetGazeHint(-3.2f);
+                if (g_matrix_display) g_matrix_display->SetGazeHint(-3.0f);
 
                 Application::GetInstance().Schedule([]() {
                     auto display = Board::GetInstance().GetDisplay();
@@ -1071,7 +1119,7 @@ static void StaggeredServoTask(void* arg) {
                 SetServoTargetSafe(0, 45);
                 SetGearTrackSync(45, 1);
                 auto_reset_ticks = 75;
-                if (g_matrix_display) g_matrix_display->SetGazeHint(3.2f);
+                if (g_matrix_display) g_matrix_display->SetGazeHint(3.0f);
 
                 Application::GetInstance().Schedule([]() {
                     auto display = Board::GetInstance().GetDisplay();
@@ -1141,7 +1189,7 @@ static void InitStaggeredServosAndSensors() {
         });
 
     McpServer::GetInstance().AddTool("self.face.set_mode",
-        "控制200x200居中发光点阵表情屏开关与待机配色。enabled(1=开启点阵表情, 0=显示原生界面)；"
+        "控制200x150宽屏发光点阵表情开关与待机配色。enabled(1=开启点阵表情, 0=显示原生界面)；"
         "color_theme(0=青蓝, 1=暖白, 2=樱花粉, 3=薄荷绿, 4=琥珀金, 5=珊瑚红, 6=柔紫, 7=冰蓝)。",
         PropertyList({
             Property("enabled", kPropertyTypeInteger, 1, 0, 1),
