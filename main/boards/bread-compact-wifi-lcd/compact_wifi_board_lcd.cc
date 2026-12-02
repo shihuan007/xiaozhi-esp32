@@ -84,13 +84,11 @@ public:
     }
 
     bool Init() {
-        // 200x150 帧缓冲 (58.6KB) 放 PSRAM
         fb_ = static_cast<uint16_t*>(
             heap_caps_malloc(kWidth * kHeight * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!fb_) {
             fb_ = static_cast<uint16_t*>(malloc(kWidth * kHeight * sizeof(uint16_t)));
         }
-        // 光晕缓冲 (3.5KB) 放内部 SRAM
         bloom_ = static_cast<uint8_t*>(
             heap_caps_malloc(kCells * 3, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         if (!bloom_) {
@@ -176,7 +174,6 @@ private:
                 unlit_w_[sy][sx] = static_cast<uint16_t>(unlit_f * 256.0f + 0.5f);
                 halo_w_[sy][sx]  = static_cast<uint16_t>(halo_f * 256.0f + 0.5f);
 
-                // 纯黑间隙 + 极微暗灰灯珠底纹，与外部黑底屏幕自然融合
                 uint8_t ur = static_cast<uint8_t>(16 * unlit_f);
                 uint8_t ug = static_cast<uint8_t>(18 * unlit_f);
                 uint8_t ub = static_cast<uint8_t>(22 * unlit_f);
@@ -385,7 +382,6 @@ private:
             bounce_y = -fabsf(sinf(time_s_ * 5.0f)) * 0.8f;
         }
 
-        // 40x30 宽屏网格中心 X = 19.5, 眼部中心 Y = 11.8
         const float lx = 11.5f + gaze_x_ + shake_x;
         const float rx = 27.5f + gaze_x_ + shake_x;
         const float cy = 11.8f + gaze_y_ + bounce_y;
@@ -455,7 +451,6 @@ private:
         }
     }
 
-    // 底部嘴型与语音/连接状态 LED 动效（第 21~27 行）
     void DrawStateOverlay(Emotion emotion, DeviceState state, uint8_t eye_color) {
         if (state == kDeviceStateSpeaking) {
             for (int i = -4; i <= 4; ++i) {
@@ -712,7 +707,6 @@ private:
         return (c.red > 20 || c.green > 20 || c.blue > 20);
     }
 
-    // 递归将原生状态栏、容器和字幕全部切换为纯黑底白字（跳过点阵画布）
     void ApplyDarkThemeRecursiveLocked(lv_obj_t* obj) {
         if (!obj || obj == face_img_) return;
         const lv_color_t black = lv_color_hex(0x000000);
@@ -775,7 +769,6 @@ private:
         }
         if (!face_img_) return;
 
-        // 自动检测：若 assets.bin 切换回浅色白底或新增子控件，立即重刷黑底白字
         lv_obj_t* first_child = lv_obj_get_child(scr, 0);
         if (first_child == face_img_) first_child = lv_obj_get_child(scr, 1);
         uint32_t cur_children = lv_obj_get_child_count(scr);
@@ -841,29 +834,34 @@ private:
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
 static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 
-// ==================== 【正式合并版】6舵机(4错峰+2同步) + 触摸 + 双红外 + 全部语音动作 ====================
-#define SERVO_PAN_GPIO         GPIO_NUM_14   // 1号舵机: 头部左右摇头 (head_lr)
-#define SERVO_TILT_GPIO        GPIO_NUM_12   // 2号舵机: 头部上下点头 (head_ud)
-#define SERVO_LEFT_ARM_GPIO    GPIO_NUM_10   // 3号舵机: 左手挥臂 (left_hand)
-#define SERVO_RIGHT_ARM_GPIO   GPIO_NUM_3    // 4号舵机: 右手挥臂 (right_hand)
-#define SERVO_LEFT_GEAR_GPIO   GPIO_NUM_1    // 5号舵机: 左侧齿轮履带 (left_gear)
-#define SERVO_RIGHT_GEAR_GPIO  GPIO_NUM_2    // 6号舵机: 右侧齿轮履带 (right_gear)
+// ==================== 4舵机错峰 + 5/6号双履带【高频交替微步软启动】+ 三路传感器 ====================
+#define SERVO_PAN_GPIO          GPIO_NUM_14   // 1号舵机: 头部左右摇头 (head_lr)
+#define SERVO_TILT_GPIO         GPIO_NUM_13   // 2号舵机: 头部上下点头 (head_ud)
+#define SERVO_LEFT_ARM_GPIO     GPIO_NUM_12   // 3号舵机: 左手挥臂 (left_hand)
+#define SERVO_RIGHT_ARM_GPIO    GPIO_NUM_11   // 4号舵机: 右手挥臂 (right_hand)
+#define SERVO_LEFT_GEAR_GPIO    GPIO_NUM_10   // 5号舵机: 左侧齿轮履带 (left_gear)
+#define SERVO_RIGHT_GEAR_GPIO   GPIO_NUM_9    // 6号舵机: 右侧齿轮履带 (right_gear)
 
-#define SENSOR_TOUCH_GPIO      GPIO_NUM_8    // 头顶 TTP223 触摸模块 (高电平触发)
-#define SENSOR_IR_LEFT_GPIO    GPIO_NUM_17   // 左侧红外避障模块 (正面4G座 RXD, 低电平触发)
-#define SENSOR_IR_RIGHT_GPIO   GPIO_NUM_18   // 右侧红外避障模块 (正面4G座 TXD, 低电平触发)
+#define SENSOR_TOUCH_GPIO       GPIO_NUM_8    // 头顶 TTP223 触摸模块 (高电平触发)
+#define SENSOR_IR_LEFT_GPIO     GPIO_NUM_17   // 头部左侧红外避障模块 (低电平触发)
+#define SENSOR_IR_RIGHT_GPIO    GPIO_NUM_18   // 头部右侧红外避障模块 (低电平触发)
 
-#define SERVO_UPPER_NUM        4             // 上半身错峰舵机数量 (索引 0~3)
-#define SERVO_TOTAL_NUM        6             // 总舵机数量 (索引 4, 5 为底部同步双齿轮)
-#define GEAR_LEFT_IDX          4             // 5号左齿轮舵机索引
-#define GEAR_RIGHT_IDX         5             // 6号右齿轮舵机索引
-#define GEAR_MIRROR_DIR        1             // 1=左右齿轮背靠背镜像安装; 0=同向安装
+#define SERVO_UPPER_NUM         4
+#define SERVO_TOTAL_NUM         6
+#define GEAR_LEFT_IDX           4
+#define GEAR_RIGHT_IDX          5
+#define GEAR_MIRROR_DIR         1
 
-#define SERVO_STEP_MS          20            // 每 20ms 微步更新一次
-#define SERVO_MAX_STEP_DEG     2             // 上半身单步最大角度: 2度/20ms
-#define GEAR_SYNC_STEP_DEG     2             // 底部双齿轮同步单步角度: 2度/20ms
-#define SERVO_HOLD_TICKS       6             // 到位保持 120ms 后自动切断 PWM 省电
-#define SERVO_COOLDOWN_TICKS   3             // 切换间歇 60ms 供板载5V电容回充
+#define SERVO_STEP_MS           20
+#define SERVO_MAX_STEP_DEG      2
+#define SERVO_HOLD_TICKS        6
+#define SERVO_COOLDOWN_TICKS    3
+
+// 5/6号履带高频交替微步软启动参数（严格单舵机供电，避免双启拉垮 5V）
+#define GEAR_ALT_BURST_DEG      6   // 单轮每次交替推进角度（度）：4~8 之间最平稳
+#define GEAR_ALT_STEP_DEG       2   // 每 20ms 软启动递增角度（度）
+#define GEAR_ALT_SETTLE_TICKS   2   // 微步到位保持时间（2 * 20ms = 40ms），确保齿轮转到位
+#define GEAR_ALT_DEADTIME_TICKS 2   // 左右切换全断电缓冲（2 * 20ms = 40ms），供 5V 电源回血
 
 struct EspIdfStaggeredServo {
     gpio_num_t pin;
@@ -877,18 +875,13 @@ struct EspIdfStaggeredServo {
 };
 
 static EspIdfStaggeredServo g_servos[SERVO_TOTAL_NUM] = {
-    {SERVO_PAN_GPIO,        LEDC_CHANNEL_1, 90, 90, 30, 150, 0, false}, // 0: 1号头左右 (GPIO 14)
-    {SERVO_TILT_GPIO,       LEDC_CHANNEL_2, 90, 90, 55, 125, 0, false}, // 1: 2号头上下 (GPIO 12)
-    {SERVO_LEFT_ARM_GPIO,   LEDC_CHANNEL_3, 90, 90, 20, 160, 0, false}, // 2: 3号左手   (GPIO 10)
-    {SERVO_RIGHT_ARM_GPIO,  LEDC_CHANNEL_4, 90, 90, 20, 160, 0, false}, // 3: 4号右手   (GPIO 3)
-    {SERVO_LEFT_GEAR_GPIO,  LEDC_CHANNEL_5, 90, 90, 10, 170, 0, false}, // 4: 5号左齿轮 (GPIO 1)
-    {SERVO_RIGHT_GEAR_GPIO, LEDC_CHANNEL_6, 90, 90, 10, 170, 0, false}  // 5: 6号右齿轮 (GPIO 2)
+    {SERVO_PAN_GPIO,        LEDC_CHANNEL_1, 90, 90, 30, 150, 0, false},
+    {SERVO_TILT_GPIO,       LEDC_CHANNEL_2, 90, 90, 55, 125, 0, false},
+    {SERVO_LEFT_ARM_GPIO,   LEDC_CHANNEL_3, 90, 90, 20, 160, 0, false},
+    {SERVO_RIGHT_ARM_GPIO,  LEDC_CHANNEL_4, 90, 90, 20, 160, 0, false},
+    {SERVO_LEFT_GEAR_GPIO,  LEDC_CHANNEL_5, 90, 90, 10, 170, 0, false},
+    {SERVO_RIGHT_GEAR_GPIO, LEDC_CHANNEL_6, 90, 90, 10, 170, 0, false}
 };
-
-// 二段来回摆动缓存(-1表示无后续段)、自动回中倒计时与传感器触发标记
-static int g_pend_angle[SERVO_TOTAL_NUM] = {-1, -1, -1, -1, -1, -1};
-static std::atomic<int>  g_auto_reset_ticks{0};
-static std::atomic<bool> g_sensor_triggered{false};
 
 static uint32_t ServoAngleToDuty(int angle) {
     if (angle < 0) angle = 0;
@@ -916,7 +909,6 @@ static void SetServoTargetSafe(int idx, int target) {
     if (target > g_servos[idx].max_angle) target = g_servos[idx].max_angle;
     g_servos[idx].target_angle = target;
     g_servos[idx].hold_counter = 0;
-    g_pend_angle[idx] = -1;
 }
 
 static void SetGearTrackSync(int delta_deg, int turn_mode = 0) {
@@ -938,9 +930,9 @@ static void SetGearTrackSync(int delta_deg, int turn_mode = 0) {
 }
 
 static void StaggeredServoTask(void* arg) {
-    // 避开开机 Wi-Fi 启动瞬间电流峰值，3秒后再逐台错峰归中到 90 度
     vTaskDelay(pdMS_TO_TICKS(3000));
 
+    // 开机错峰单台归中，确保不产生浪涌电流
     for (int i = 0; i < SERVO_TOTAL_NUM; i++) {
         ServoWriteAngle(i, 90);
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -949,8 +941,14 @@ static void StaggeredServoTask(void* arg) {
     }
 
     int active_upper_idx = -1;
-    bool gears_sync_active = false;
+    int active_gear_idx = -1;
+    int gear_next_turn = GEAR_LEFT_IDX;
+    int gear_burst_rem = 0;
+    int gear_settle_ticks = 0;
+    int gear_deadtime_ticks = 0;
+
     int cooldown_ticks = 0;
+    int auto_reset_ticks = 0;
     int idle_listen_ticks = 0;
     constexpr int kAutoListenTicks = AUTO_LISTEN_RETRY_MS / SERVO_STEP_MS;
 
@@ -981,30 +979,47 @@ static void StaggeredServoTask(void* arg) {
             idle_listen_ticks = 0;
         }
 
-        // 1. 检查待执行的舵机任务（优先上半身单路错峰，空闲后再双齿轮同步）
-        if (active_upper_idx == -1 && !gears_sync_active) {
+        // 1. 若正处于左右履带切换的全断电缓冲期，先等供电回血
+        if (gear_deadtime_ticks > 0) {
+            gear_deadtime_ticks--;
+            continue;
+        }
+
+        // 2. 所有舵机均空闲时，按优先级挑选下一台待动作舵机（全机严格单台供电）
+        if (active_upper_idx == -1 && active_gear_idx == -1) {
             if (cooldown_ticks > 0) {
                 cooldown_ticks--;
                 continue;
             }
             for (int i = 0; i < SERVO_UPPER_NUM; i++) {
-                if (g_servos[i].current_angle != g_servos[i].target_angle || g_pend_angle[i] != -1) {
+                if (g_servos[i].current_angle != g_servos[i].target_angle) {
                     active_upper_idx = i;
                     g_servos[i].hold_counter = 0;
                     break;
                 }
             }
             if (active_upper_idx == -1) {
-                if (g_servos[GEAR_LEFT_IDX].current_angle != g_servos[GEAR_LEFT_IDX].target_angle ||
-                    g_servos[GEAR_RIGHT_IDX].current_angle != g_servos[GEAR_RIGHT_IDX].target_angle) {
-                    gears_sync_active = true;
-                    g_servos[GEAR_LEFT_IDX].hold_counter = 0;
-                    g_servos[GEAR_RIGHT_IDX].hold_counter = 0;
+                bool needL = (g_servos[GEAR_LEFT_IDX].current_angle != g_servos[GEAR_LEFT_IDX].target_angle);
+                bool needR = (g_servos[GEAR_RIGHT_IDX].current_angle != g_servos[GEAR_RIGHT_IDX].target_angle);
+                if (needL || needR) {
+                    if (needL && needR) {
+                        active_gear_idx = gear_next_turn;
+                        gear_next_turn = (gear_next_turn == GEAR_LEFT_IDX) ? GEAR_RIGHT_IDX : GEAR_LEFT_IDX;
+                    } else {
+                        active_gear_idx = needL ? GEAR_LEFT_IDX : GEAR_RIGHT_IDX;
+                    }
+                    // 互斥兜底：拉起当前履带前确保另一侧完全断电
+                    int other_idx = (active_gear_idx == GEAR_LEFT_IDX) ? GEAR_RIGHT_IDX : GEAR_LEFT_IDX;
+                    ServoDetach(other_idx);
+
+                    int dist = std::abs(g_servos[active_gear_idx].target_angle - g_servos[active_gear_idx].current_angle);
+                    gear_burst_rem = (dist < GEAR_ALT_BURST_DEG) ? dist : GEAR_ALT_BURST_DEG;
+                    gear_settle_ticks = 0;
                 }
             }
         }
 
-        // 2A. 执行上半身单舵机错峰移动（支持二段来回摆动）
+        // 3. 上半身 1~4 号舵机错峰驱动
         if (active_upper_idx != -1) {
             EspIdfStaggeredServo &s = g_servos[active_upper_idx];
             if (s.current_angle != s.target_angle) {
@@ -1014,153 +1029,127 @@ static void StaggeredServoTask(void* arg) {
             } else {
                 s.hold_counter++;
                 if (s.hold_counter >= SERVO_HOLD_TICKS) {
-                    if (g_pend_angle[active_upper_idx] != -1) {
-                        int next_ang = g_pend_angle[active_upper_idx];
-                        SetServoTargetSafe(active_upper_idx, next_ang);
-                    } else {
-                        ServoDetach(active_upper_idx);
-                        active_upper_idx = -1;
-                        cooldown_ticks = SERVO_COOLDOWN_TICKS;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // 2B. 执行底部 5号 & 6号双齿轮【严格同帧同步】移动
-        if (gears_sync_active) {
-            EspIdfStaggeredServo &sL = g_servos[GEAR_LEFT_IDX];
-            EspIdfStaggeredServo &sR = g_servos[GEAR_RIGHT_IDX];
-            bool left_moving  = (sL.current_angle != sL.target_angle);
-            bool right_moving = (sR.current_angle != sR.target_angle);
-
-            if (left_moving || right_moving) {
-                if (left_moving) {
-                    int diffL = sL.target_angle - sL.current_angle;
-                    sL.current_angle += (std::abs(diffL) <= GEAR_SYNC_STEP_DEG) ? diffL : ((diffL > 0) ? GEAR_SYNC_STEP_DEG : -GEAR_SYNC_STEP_DEG);
-                }
-                if (right_moving) {
-                    int diffR = sR.target_angle - sR.current_angle;
-                    sR.current_angle += (std::abs(diffR) <= GEAR_SYNC_STEP_DEG) ? diffR : ((diffR > 0) ? GEAR_SYNC_STEP_DEG : -GEAR_SYNC_STEP_DEG);
-                }
-                ServoWriteAngle(GEAR_LEFT_IDX, sL.current_angle);
-                ServoWriteAngle(GEAR_RIGHT_IDX, sR.current_angle);
-            } else {
-                sL.hold_counter++;
-                if (sL.hold_counter >= SERVO_HOLD_TICKS) {
-                    ServoDetach(GEAR_LEFT_IDX);
-                    ServoDetach(GEAR_RIGHT_IDX);
-                    gears_sync_active = false;
+                    ServoDetach(active_upper_idx);
+                    active_upper_idx = -1;
                     cooldown_ticks = SERVO_COOLDOWN_TICKS;
                 }
             }
             continue;
         }
 
-        // 3. 动作全部完成后，处理自动回中倒计时（说话状态下也允许平滑回中）
-        int reset_ticks = g_auto_reset_ticks.load();
-        if (reset_ticks > 0) {
-            reset_ticks--;
-            g_auto_reset_ticks.store(reset_ticks);
-            if (reset_ticks == 0) {
-                for (int i = 0; i < SERVO_UPPER_NUM; i++) {
-                    SetServoTargetSafe(i, 90);
-                }
-                SetGearTrackSync(0, 0);
-                // 仅当由触摸/红外传感器触发时，才重置表情和视线，避免打断语音对话表情
-                if (g_sensor_triggered.exchange(false)) {
-                    if (g_matrix_display) {
-                        g_matrix_display->SetGazeHint(0.0f);
-                    }
-                    Application::GetInstance().Schedule([]() {
-                        auto display = Board::GetInstance().GetDisplay();
-                        if (display) {
-                            display->SetEmotion("neutral");
-                        }
-                    });
+        // 4. 5/6 号双履带高频交替微步软启动驱动（每次只驱动一侧 6°，到位即断电让给另一侧）
+        if (active_gear_idx != -1) {
+            EspIdfStaggeredServo &s = g_servos[active_gear_idx];
+            if (gear_burst_rem > 0 && s.current_angle != s.target_angle) {
+                int diff = s.target_angle - s.current_angle;
+                int step = std::abs(diff);
+                if (step > GEAR_ALT_STEP_DEG) step = GEAR_ALT_STEP_DEG;
+                if (step > gear_burst_rem) step = gear_burst_rem;
+                s.current_angle += (diff > 0) ? step : -step;
+                gear_burst_rem -= step;
+                ServoWriteAngle(active_gear_idx, s.current_angle);
+            } else {
+                gear_settle_ticks++;
+                if (gear_settle_ticks >= GEAR_ALT_SETTLE_TICKS) {
+                    ServoDetach(active_gear_idx);
+                    active_gear_idx = -1;
+                    gear_deadtime_ticks = GEAR_ALT_DEADTIME_TICKS;
                 }
             }
             continue;
         }
 
-        // 4. 仅在空闲或聆听态检测触摸和左右红外传感器
         if (cur_state != kDeviceStateIdle && cur_state != kDeviceStateListening) {
             continue;
         }
 
-        bool touch_active = (gpio_get_level(SENSOR_TOUCH_GPIO) == 1);
-        bool left_ir_active = (gpio_get_level(SENSOR_IR_LEFT_GPIO) == 0);
-        bool right_ir_active = (gpio_get_level(SENSOR_IR_RIGHT_GPIO) == 0);
-
-        if (touch_active) {
-            SetServoTargetSafe(0, 90);
-            SetServoTargetSafe(1, 65);
-            SetServoTargetSafe(2, 145);
-            SetServoTargetSafe(3, 35);
-            SetGearTrackSync(50, 0);
-            g_sensor_triggered.store(true);
-            g_auto_reset_ticks.store(75);
-            if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
-
-            Application::GetInstance().Schedule([]() {
-                auto& app = Application::GetInstance();
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) {
-                    display->SetEmotion("happy");
-                    display->SetChatMessage("system", "感受到摸头啦~");
+        if (auto_reset_ticks > 0) {
+            auto_reset_ticks--;
+            if (auto_reset_ticks == 0) {
+                for (int i = 0; i < SERVO_UPPER_NUM; i++) {
+                    SetServoTargetSafe(i, 90);
                 }
-                if (app.GetDeviceState() == kDeviceStateIdle) {
-                    app.ToggleChatState();
+                SetGearTrackSync(0, 0);
+                if (g_matrix_display) {
+                    g_matrix_display->SetGazeHint(0.0f);
                 }
-            });
-        } else if (left_ir_active && right_ir_active) {
-            SetServoTargetSafe(0, 90);
-            SetGearTrackSync(-45, 0);
-            g_sensor_triggered.store(true);
-            g_auto_reset_ticks.store(75);
-            if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("neutral");
+                    }
+                });
+            }
+        } else {
+            bool touch_active = (gpio_get_level(SENSOR_TOUCH_GPIO) == 1);
+            bool left_ir_active = (gpio_get_level(SENSOR_IR_LEFT_GPIO) == 0);
+            bool right_ir_active = (gpio_get_level(SENSOR_IR_RIGHT_GPIO) == 0);
 
-            Application::GetInstance().Schedule([]() {
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) {
-                    display->SetEmotion("surprised");
-                    display->SetChatMessage("system", "哇！离我太近啦！");
-                }
-            });
-        } else if (left_ir_active) {
-            SetServoTargetSafe(0, 135);
-            SetGearTrackSync(45, 2);
-            g_sensor_triggered.store(true);
-            g_auto_reset_ticks.store(75);
-            if (g_matrix_display) g_matrix_display->SetGazeHint(-3.0f);
+            if (touch_active) {
+                SetServoTargetSafe(0, 90);
+                SetServoTargetSafe(1, 65);
+                SetServoTargetSafe(2, 145);
+                SetServoTargetSafe(3, 35);
+                SetGearTrackSync(50, 0);
+                auto_reset_ticks = 75;
+                if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
 
-            Application::GetInstance().Schedule([]() {
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) {
-                    display->SetEmotion("thinking");
-                    display->SetChatMessage("system", "左边有动静 👀");
-                }
-            });
-        } else if (right_ir_active) {
-            SetServoTargetSafe(0, 45);
-            SetGearTrackSync(45, 1);
-            g_sensor_triggered.store(true);
-            g_auto_reset_ticks.store(75);
-            if (g_matrix_display) g_matrix_display->SetGazeHint(3.0f);
+                Application::GetInstance().Schedule([]() {
+                    auto& app = Application::GetInstance();
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("happy");
+                        display->SetChatMessage("system", "感受到摸头啦~");
+                    }
+                    if (app.GetDeviceState() == kDeviceStateIdle) {
+                        app.ToggleChatState();
+                    }
+                });
+            } else if (left_ir_active && right_ir_active) {
+                SetServoTargetSafe(0, 90);
+                SetGearTrackSync(-45, 0);
+                auto_reset_ticks = 75;
+                if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
 
-            Application::GetInstance().Schedule([]() {
-                auto display = Board::GetInstance().GetDisplay();
-                if (display) {
-                    display->SetEmotion("cool");
-                    display->SetChatMessage("system", "右边有动静 👀");
-                }
-            });
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("surprised");
+                        display->SetChatMessage("system", "哇！离我太近啦！");
+                    }
+                });
+            } else if (left_ir_active) {
+                SetServoTargetSafe(0, 135);
+                SetGearTrackSync(45, 2);
+                auto_reset_ticks = 75;
+                if (g_matrix_display) g_matrix_display->SetGazeHint(-3.0f);
+
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("thinking");
+                        display->SetChatMessage("system", "左边有动静 👀");
+                    }
+                });
+            } else if (right_ir_active) {
+                SetServoTargetSafe(0, 45);
+                SetGearTrackSync(45, 1);
+                auto_reset_ticks = 75;
+                if (g_matrix_display) g_matrix_display->SetGazeHint(3.0f);
+
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("cool");
+                        display->SetChatMessage("system", "右边有动静 👀");
+                    }
+                });
+            }
         }
     }
 }
 
 static void InitStaggeredServosAndSensors() {
-    // 1. 初始化头顶触摸与左右红外引脚
     gpio_config_t io_conf = {};
     io_conf.intr_type = GPIO_INTR_DISABLE;
     io_conf.mode = GPIO_MODE_INPUT;
@@ -1174,7 +1163,6 @@ static void InitStaggeredServosAndSensors() {
     io_conf.pull_up_en = GPIO_PULLUP_ENABLE;
     gpio_config(&io_conf);
 
-    // 2. 初始化 50Hz 舵机 PWM 定时器与 6 路通道（初始占空比 0，由后台任务延迟 3 秒后错峰归中）
     ledc_timer_config_t timer_conf = {};
     timer_conf.speed_mode = LEDC_LOW_SPEED_MODE;
     timer_conf.duty_resolution = LEDC_TIMER_14_BIT;
@@ -1194,12 +1182,11 @@ static void InitStaggeredServosAndSensors() {
         ledc_channel_config(&ch_conf);
     }
 
-    // 3. 注册精细角度控制工具 (self.servo.set_angles)
     McpServer::GetInstance().AddTool("self.servo.set_angles",
-        "控制机器人上半身四舵机错峰转动与底部双齿轮履带(gear_sync)同步驱动。"
+        "控制机器人上半身四舵机错峰转动与底部双齿轮履带(gear_sync)交替微步驱动。"
         "参数说明: head_lr为头左右(30~150)；head_ud为头上下(55~125)；"
         "left_hand为左手(20~160)；right_hand为右手(20~160)；"
-        "gear_sync为底部双齿轮同步直行参数(90=停止, 150=同步前进, 30=同步后退)。",
+        "gear_sync为底部双齿轮直行参数(90=停止, 150=前进, 30=后退)。",
         PropertyList({
             Property("head_lr", kPropertyTypeInteger, 90, 30, 150),
             Property("head_ud", kPropertyTypeInteger, 90, 55, 125),
@@ -1208,8 +1195,6 @@ static void InitStaggeredServosAndSensors() {
             Property("gear_sync", kPropertyTypeInteger, 90, 20, 160)
         }),
         [](const PropertyList& properties) -> ReturnValue {
-            g_sensor_triggered.store(false);
-            g_auto_reset_ticks.store(0);
             SetServoTargetSafe(0, properties["head_lr"].value<int>());
             SetServoTargetSafe(1, properties["head_ud"].value<int>());
             SetServoTargetSafe(2, properties["left_hand"].value<int>());
@@ -1219,69 +1204,6 @@ static void InitStaggeredServosAndSensors() {
             return true;
         });
 
-    // 4. 注册预设连贯动作工具 (已从构造函数合并至此，支持来回点头/摇头自动回中)
-    McpServer::GetInstance().AddTool("self.servo.do_action",
-        "控制机器人做出连贯肢体与底盘履带同步动作。action_type取值："
-        "1=点头, 2=摇头, 3=举左手, 4=举右手, 5=双手欢呼, "
-        "6=底盘双齿轮同步前进, 7=底盘双齿轮同步后退, 8=原地左转, 9=原地右转, 0=全部立正归位。",
-        PropertyList({
-            Property("action_type", kPropertyTypeInteger, 0, 9)
-        }),
-        [](const PropertyList& properties) -> ReturnValue {
-            int action_type = properties["action_type"].value<int>();
-            g_sensor_triggered.store(false);
-            switch (action_type) {
-                case 1: // 上下来回点头并自动回中
-                    SetServoTargetSafe(1, 60);
-                    g_pend_angle[1] = 115;
-                    g_auto_reset_ticks.store(35);
-                    break;
-                case 2: // 左右来回摇头并自动回中
-                    SetServoTargetSafe(0, 135);
-                    g_pend_angle[0] = 45;
-                    g_auto_reset_ticks.store(35);
-                    break;
-                case 3: // 举左手后自动回中
-                    SetServoTargetSafe(2, 150);
-                    g_auto_reset_ticks.store(50);
-                    break;
-                case 4: // 举右手后自动回中
-                    SetServoTargetSafe(3, 30);
-                    g_auto_reset_ticks.store(50);
-                    break;
-                case 5: // 双手欢呼后自动回中
-                    SetServoTargetSafe(1, 65);
-                    SetServoTargetSafe(2, 150);
-                    SetServoTargetSafe(3, 30);
-                    g_auto_reset_ticks.store(60);
-                    break;
-                case 6: // 5号、6号双齿轮同步前进
-                    g_auto_reset_ticks.store(0);
-                    SetGearTrackSync(65, 0);
-                    break;
-                case 7: // 5号、6号双齿轮同步后退
-                    g_auto_reset_ticks.store(0);
-                    SetGearTrackSync(-65, 0);
-                    break;
-                case 8: // 5号、6号双齿轮同步原地左转
-                    g_auto_reset_ticks.store(0);
-                    SetGearTrackSync(55, 1);
-                    break;
-                case 9: // 5号、6号双齿轮同步原地右转
-                    g_auto_reset_ticks.store(0);
-                    SetGearTrackSync(55, 2);
-                    break;
-                case 0:
-                default:
-                    g_auto_reset_ticks.store(0);
-                    for (int i = 0; i < SERVO_UPPER_NUM; i++) SetServoTargetSafe(i, 90);
-                    SetGearTrackSync(0, 0);
-                    break;
-            }
-            return true;
-        });
-
-    // 5. 注册宽屏发光点阵表情控制工具
     McpServer::GetInstance().AddTool("self.face.set_mode",
         "控制200x150宽屏发光点阵表情开关与待机配色。enabled(1=开启点阵表情, 0=显示原生界面)；"
         "color_theme(0=青蓝, 1=暖白, 2=樱花粉, 3=薄荷绿, 4=琥珀金, 5=珊瑚红, 6=柔紫, 7=冰蓝)。",
@@ -1297,7 +1219,6 @@ static void InitStaggeredServosAndSensors() {
             return true;
         });
 
-    // 6. 注册常驻聆听开关工具
     McpServer::GetInstance().AddTool("self.system.set_always_listen",
         "控制机器人是否保持常驻聆听不休眠。enabled(1=保持常驻聆听不休眠, 0=允许休眠待机)。",
         PropertyList({
@@ -1441,8 +1362,47 @@ public:
             GetBacklight()->RestoreBrightness();
         }
 
-        // 启动6台舵机(4错峰+2同步)、三路传感器与全部语音控制工具
         InitStaggeredServosAndSensors();
+
+        McpServer::GetInstance().AddTool("self.servo.do_action",
+            "控制机器人做出连贯肢体与底盘履带交替微步动作。action_type取值："
+            "1=点头, 2=摇头, 3=举左手, 4=举右手, 5=双手欢呼, "
+            "6=底盘双齿轮前进, 7=底盘双齿轮后退, 8=原地左转, 9=原地右转, 0=全部立正归位。",
+            PropertyList({
+                Property("action_type", kPropertyTypeInteger, 0, 9)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                int action_type = properties["action_type"].value<int>();
+                switch (action_type) {
+                    case 1: SetServoTargetSafe(1, 60); break;
+                    case 2: SetServoTargetSafe(0, 135); break;
+                    case 3: SetServoTargetSafe(2, 150); break;
+                    case 4: SetServoTargetSafe(3, 30); break;
+                    case 5:
+                        SetServoTargetSafe(1, 65);
+                        SetServoTargetSafe(2, 150);
+                        SetServoTargetSafe(3, 30);
+                        break;
+                    case 6:
+                        SetGearTrackSync(65, 0);
+                        break;
+                    case 7:
+                        SetGearTrackSync(-65, 0);
+                        break;
+                    case 8:
+                        SetGearTrackSync(55, 1);
+                        break;
+                    case 9:
+                        SetGearTrackSync(55, 2);
+                        break;
+                    case 0:
+                    default:
+                        for (int i = 0; i < SERVO_UPPER_NUM; i++) SetServoTargetSafe(i, 90);
+                        SetGearTrackSync(0, 0);
+                        break;
+                }
+                return true;
+            });
     }
 
     virtual Led* GetLed() override {
