@@ -857,11 +857,11 @@ static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 #define SERVO_HOLD_TICKS        6
 #define SERVO_COOLDOWN_TICKS    3
 
-// 5/6号履带高频交替微步软启动参数（严格单舵机供电，避免双启拉垮 5V）
-#define GEAR_ALT_BURST_DEG      6   // 单轮每次交替推进角度（度）：4~8 之间最平稳
+// 5/6号履带高频交替微步软启动参数（320ms 充足唤醒窗口 + 严格单舵机供电）
+#define GEAR_ALT_BURST_DEG      20  // 单轮每次连续推进 20°（约 200ms 斜坡），确保唤醒数字 MG90S
 #define GEAR_ALT_STEP_DEG       2   // 每 20ms 软启动递增角度（度）
-#define GEAR_ALT_SETTLE_TICKS   2   // 微步到位保持时间（2 * 20ms = 40ms），确保齿轮转到位
-#define GEAR_ALT_DEADTIME_TICKS 2   // 左右切换全断电缓冲（2 * 20ms = 40ms），供 5V 电源回血
+#define GEAR_ALT_SETTLE_TICKS   6   // 到位保持 120ms（与 1~4 号舵机一致），保证齿轮转到位
+#define GEAR_ALT_DEADTIME_TICKS 3   // 左右切换全断电缓冲 60ms，供 5V 电源回血
 
 struct EspIdfStaggeredServo {
     gpio_num_t pin;
@@ -1037,7 +1037,7 @@ static void StaggeredServoTask(void* arg) {
             continue;
         }
 
-        // 4. 5/6 号双履带高频交替微步软启动驱动（每次只驱动一侧 6°，到位即断电让给另一侧）
+        // 4. 5/6 号双履带高频交替微步软启动驱动（每次驱动一侧 20°，保持 120ms 后断电让给另一侧）
         if (active_gear_idx != -1) {
             EspIdfStaggeredServo &s = g_servos[active_gear_idx];
             if (gear_burst_rem > 0 && s.current_angle != s.target_angle) {
