@@ -14,7 +14,6 @@
 #include <lvgl.h>
 #include <atomic>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 
 #include "wifi_board.h"
@@ -37,7 +36,7 @@
 // 画布圆角半径（像素）
 #define MATRIX_CORNER_RADIUS   12
 
-// 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认待机
+// 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认待机（外出便携更省电，可通过语音随时切换）
 #define KEEP_ALWAYS_LISTENING  1
 // 退回待机后自动重连聆听的等待时间（毫秒）
 #define AUTO_LISTEN_RETRY_MS   2000
@@ -832,40 +831,70 @@ private:
     std::atomic<int>  theme_color_{0};
 };
 
+class CompactWifiBoardLCD;
+static CompactWifiBoardLCD* g_board_instance = nullptr;
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
 static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 
-// ==================== 6舵机同步平滑驱动（适配 5V/5A 独立供电）+ 三路传感器 ====================
-// 严格对齐终版接线图扩展板背面焊点：GPIO 14 / 12 / 10 / 3 / 1 / 2
-#define SERVO_PAN_GPIO          GPIO_NUM_14   // 1号舵机: 头部左右摇头 (head_lr)
-#define SERVO_TILT_GPIO         GPIO_NUM_12   // 2号舵机: 头部上下点头 (head_ud)
-#define SERVO_LEFT_ARM_GPIO     GPIO_NUM_10   // 3号舵机: 左手挥臂 (left_hand)
-#define SERVO_RIGHT_ARM_GPIO    GPIO_NUM_3    // 4号舵机: 右手挥臂 (right_hand)
-#define SERVO_LEFT_GEAR_GPIO    GPIO_NUM_1    // 5号舵机: 左侧齿轮履带 (left_gear)
-#define SERVO_RIGHT_GEAR_GPIO   GPIO_NUM_2    // 6号舵机: 右侧齿轮履带 (right_gear)
+// ==================== 1~4号180°舵机错峰 + 5/6号360°履带(油门60) + 长按触摸5秒配网 ====================
+// 严格匹配最终焊接图引脚: GPIO 14 / 12 / 10 / 3 / 1 / 2
+#define SERVO_PAN_GPIO           GPIO_NUM_14   // 1号舵机(180°): 头部左右摇头 (head_lr)
+#define SERVO_TILT_GPIO          GPIO_NUM_12   // 2号舵机(180°): 头部上下点头 (head_ud)
+#define SERVO_LEFT_ARM_GPIO      GPIO_NUM_10   // 3号舵机(180°): 左手挥臂 (left_hand)
+#define SERVO_RIGHT_ARM_GPIO     GPIO_NUM_3    // 4号舵机(180°): 右手挥臂 (right_hand)
+#define SERVO_LEFT_GEAR_GPIO     GPIO_NUM_1    // 5号舵机(360°): 左侧履带连续旋转
+#define SERVO_RIGHT_GEAR_GPIO    GPIO_NUM_2    // 6号舵机(360°): 右侧履带连续旋转
 
-#define SENSOR_TOUCH_GPIO       GPIO_NUM_8    // 头顶 TTP223 触摸模块 (高电平触发)
-#define SENSOR_IR_LEFT_GPIO     GPIO_NUM_17   // 头部左侧红外避障模块 (低电平触发)
-#define SENSOR_IR_RIGHT_GPIO    GPIO_NUM_18   // 头部右侧红外避障模块 (低电平触发)
+#define SENSOR_TOUCH_GPIO        GPIO_NUM_8    // 头顶 TTP223 触摸模块 (高电平触发，长按5秒进入WiFi配网)
+#define SENSOR_IR_LEFT_GPIO      GPIO_NUM_17   // 头部左侧红外避障模块 (低电平触发)
+#define SENSOR_IR_RIGHT_GPIO     GPIO_NUM_18   // 头部右侧红外避障模块 (低电平触发)
 
-#define SERVO_UPPER_NUM         4
-#define SERVO_TOTAL_NUM         6
-#define GEAR_LEFT_IDX           4
-#define GEAR_RIGHT_IDX          5
-#define GEAR_MIRROR_DIR         1   // 1 = 左右履带对向镜像安装
+#define SERVO_UPPER_NUM          4
+#define SERVO_TOTAL_NUM          6
+#define GEAR_LEFT_IDX            4
+#define GEAR_RIGHT_IDX           5
 
-#define SERVO_STEP_MS           20  // 50Hz 舵机控制周期
-#define SERVO_MAX_STEP_DEG      3   // 上半身舵机每 20ms 最大步进 3°（丝滑无冲击）
-#define SERVO_HOLD_TICKS        10  // 到位保持 200ms 后自动释放 PWM，防发热与滋滋异响
+#define SERVO_STEP_MS            20
+#define SERVO_MAX_STEP_DEG       2
+#define SERVO_HOLD_TICKS         6
+#define SERVO_COOLDOWN_TICKS     3
 
-// 5/6号 360° 履带舵机同步软启动参数（独立 5V/5A 供电，双轮可真正同步直行/转向）
-#define GEAR_SPEED_RAMP_STEP    8   // 每 20ms 速度斜坡步进，软启停防抬头打滑
-#define GEAR_DEFAULT_DRIVE_MS   800 // 默认直行/后退持续时间（毫秒）
-#define GEAR_DEFAULT_TURN_MS    500 // 默认原地转向持续时间（毫秒）
-#define GEAR_LEFT_STOP_TRIM     0   // 左轮 90° 中位微调（若停不稳可试 ±1~±3）
-#define GEAR_RIGHT_STOP_TRIM    0   // 右轮 90° 中位微调
+// 头顶触摸长按时间阈值（基于 20ms 循环）
+#define TOUCH_WIFI_CONFIG_TICKS  (5000 / SERVO_STEP_MS)   // 250 ticks = 5.0 秒进入 WiFi 配网
+#define TOUCH_HINT_TICKS         (3000 / SERVO_STEP_MS)   // 150 ticks = 3.0 秒显示提示
+#define TOUCH_PAT_MAX_TICKS      (1500 / SERVO_STEP_MS)   // 75 ticks  = 1.5 秒内松手算轻摸头
 
-struct EspIdfServo {
+// ---------- 5/6号 360° 履带舵机独立供电大推力参数 ----------
+// 0 = 错峰软启动双驱（独立 5V/5A Mini560 供电下走直线最稳）
+// 1 = 严格单轮交替脉冲（极弱电源兜底）
+#define GEAR_360_STRICT_SINGLE_POWER  0
+
+// 方向校准：如果说“向前走”时哪一侧履带往后转，把对应的 0 改成 1（或 1 改成 0）即可
+#define GEAR_LEFT_INVERT         0
+#define GEAR_RIGHT_INVERT        1
+
+// 停转中位值（一般为 90，若微调速度为 0 时仍慢转可微调 88~92）
+#define GEAR_LEFT_STOP_ANGLE     90
+#define GEAR_RIGHT_STOP_ANGLE    90
+
+// 360° 巡航油门已按独立 5V/5A 电源调大至 60（对应 90±60，推力充足）
+#define GEAR_360_SPEED_OFFSET    60  // 目标速度偏移（范围 20~85，默认 60）
+#define GEAR_360_RAMP_STEP       8   // 每 20ms 加速步进（约 160ms 平顺加速至 60 档位）
+#define GEAR_360_STAGGER_TICKS   9   // 左右错峰启动间隔（9 * 20ms = 180ms）
+
+// 模式 1（严格单轮交替）专用参数
+#define GEAR_360_ALT_ON_MS       240
+#define GEAR_360_ALT_DEAD_MS     60
+
+enum Track360Mode : int {
+    kTrackStop = 0,
+    kTrackForward,
+    kTrackBackward,
+    kTrackTurnLeft,
+    kTrackTurnRight
+};
+
+struct EspIdfStaggeredServo {
     gpio_num_t pin;
     ledc_channel_t channel;
     int current_angle;
@@ -876,22 +905,18 @@ struct EspIdfServo {
     bool is_attached;
 };
 
-static portMUX_TYPE g_servo_mux = portMUX_INITIALIZER_UNLOCKED;
-
-static EspIdfServo g_servos[SERVO_TOTAL_NUM] = {
+static EspIdfStaggeredServo g_servos[SERVO_TOTAL_NUM] = {
     {SERVO_PAN_GPIO,        LEDC_CHANNEL_1, 90, 90, 30, 150, 0, false},
     {SERVO_TILT_GPIO,       LEDC_CHANNEL_2, 90, 90, 55, 125, 0, false},
     {SERVO_LEFT_ARM_GPIO,   LEDC_CHANNEL_3, 90, 90, 20, 160, 0, false},
     {SERVO_RIGHT_ARM_GPIO,  LEDC_CHANNEL_4, 90, 90, 20, 160, 0, false},
-    {SERVO_LEFT_GEAR_GPIO,  LEDC_CHANNEL_5, 90, 90, 10, 170, 0, false},
-    {SERVO_RIGHT_GEAR_GPIO, LEDC_CHANNEL_6, 90, 90, 10, 170, 0, false}
+    {SERVO_LEFT_GEAR_GPIO,  LEDC_CHANNEL_5, 90, 90,  0, 180, 0, false},
+    {SERVO_RIGHT_GEAR_GPIO, LEDC_CHANNEL_6, 90, 90,  0, 180, 0, false}
 };
 
-// 双履带同步运行状态（由互斥锁保护，兼容 MCP 回调与定时任务并发写入）
-static int g_track_target_l = 90;
-static int g_track_target_r = 90;
-static int g_track_run_ticks = 0;
-static int g_track_brake_ticks = 0;
+static std::atomic<int> g_track_req_mode{kTrackStop};
+static std::atomic<int> g_track_req_ms{0};
+static std::atomic<int> g_track_req_seq{0};
 
 static uint32_t ServoAngleToDuty(int angle) {
     if (angle < 0) angle = 0;
@@ -908,104 +933,134 @@ static void ServoWriteAngle(int idx, int angle) {
 }
 
 static void ServoDetach(int idx) {
-    if (!g_servos[idx].is_attached) return;
     ledc_set_duty(LEDC_LOW_SPEED_MODE, g_servos[idx].channel, 0);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, g_servos[idx].channel);
     g_servos[idx].is_attached = false;
 }
 
 static void SetServoTargetSafe(int idx, int target) {
-    if (idx < 0 || idx >= SERVO_TOTAL_NUM) return;
+    if (idx < 0 || idx >= SERVO_UPPER_NUM) return;
     if (target < g_servos[idx].min_angle) target = g_servos[idx].min_angle;
     if (target > g_servos[idx].max_angle) target = g_servos[idx].max_angle;
-    portENTER_CRITICAL(&g_servo_mux);
     g_servos[idx].target_angle = target;
     g_servos[idx].hold_counter = 0;
-    portEXIT_CRITICAL(&g_servo_mux);
 }
 
-static void StopGearTracks() {
-    portENTER_CRITICAL(&g_servo_mux);
-    g_track_target_l = 90 + GEAR_LEFT_STOP_TRIM;
-    g_track_target_r = 90 + GEAR_RIGHT_STOP_TRIM;
-    g_track_run_ticks = 0;
-    g_track_brake_ticks = 2;  // 发送 40ms 中位刹车信号后再断开 PWM
-    portEXIT_CRITICAL(&g_servo_mux);
+static int CalcTrack360Angle(int idx, int dir_sign, int speed_offset) {
+    int stop_angle = (idx == GEAR_LEFT_IDX) ? GEAR_LEFT_STOP_ANGLE : GEAR_RIGHT_STOP_ANGLE;
+    if (dir_sign == 0 || speed_offset <= 0) return stop_angle;
+
+    bool invert = (idx == GEAR_LEFT_IDX) ? (GEAR_LEFT_INVERT != 0) : (GEAR_RIGHT_INVERT != 0);
+    int actual_dir = invert ? -dir_sign : dir_sign;
+    int val = stop_angle + actual_dir * speed_offset;
+    if (val < 0) val = 0;
+    if (val > 180) val = 180;
+    return val;
 }
 
-// delta_deg=0 立即停机；非 0 时双轮同步软启动行驶指定时长后自动刹车停机
-static void SetGearTrackSync(int delta_deg, int turn_mode = 0, int duration_ms = -1) {
-    if (delta_deg == 0) {
-        StopGearTracks();
-        return;
+static void StartTrack360Move(int mode, int duration_ms) {
+    if (mode <= kTrackStop || mode > kTrackTurnRight || duration_ms <= 0) {
+        g_track_req_mode.store(kTrackStop);
+        g_track_req_ms.store(0);
+    } else {
+        if (duration_ms < 300) duration_ms = 300;
+        if (duration_ms > 4000) duration_ms = 4000;
+        g_track_req_mode.store(mode);
+        g_track_req_ms.store(duration_ms);
     }
-
-    int left_target = 90 + GEAR_LEFT_STOP_TRIM + delta_deg;
-    int right_target = 90 + GEAR_RIGHT_STOP_TRIM + delta_deg;
-
-    if (turn_mode == 0) {
-        right_target = (GEAR_MIRROR_DIR == 1)
-            ? (90 + GEAR_RIGHT_STOP_TRIM - delta_deg)
-            : (90 + GEAR_RIGHT_STOP_TRIM + delta_deg);
-    } else if (turn_mode == 1) {
-        left_target  = 90 + GEAR_LEFT_STOP_TRIM - std::abs(delta_deg);
-        right_target = (GEAR_MIRROR_DIR == 1)
-            ? (90 + GEAR_RIGHT_STOP_TRIM - std::abs(delta_deg))
-            : (90 + GEAR_RIGHT_STOP_TRIM + std::abs(delta_deg));
-    } else if (turn_mode == 2) {
-        left_target  = 90 + GEAR_LEFT_STOP_TRIM + std::abs(delta_deg);
-        right_target = (GEAR_MIRROR_DIR == 1)
-            ? (90 + GEAR_RIGHT_STOP_TRIM + std::abs(delta_deg))
-            : (90 + GEAR_RIGHT_STOP_TRIM - std::abs(delta_deg));
-    }
-
-    if (left_target < g_servos[GEAR_LEFT_IDX].min_angle) left_target = g_servos[GEAR_LEFT_IDX].min_angle;
-    if (left_target > g_servos[GEAR_LEFT_IDX].max_angle) left_target = g_servos[GEAR_LEFT_IDX].max_angle;
-    if (right_target < g_servos[GEAR_RIGHT_IDX].min_angle) right_target = g_servos[GEAR_RIGHT_IDX].min_angle;
-    if (right_target > g_servos[GEAR_RIGHT_IDX].max_angle) right_target = g_servos[GEAR_RIGHT_IDX].max_angle;
-
-    if (duration_ms < 0) {
-        duration_ms = (turn_mode == 0) ? GEAR_DEFAULT_DRIVE_MS : GEAR_DEFAULT_TURN_MS;
-    }
-    int ticks = duration_ms / SERVO_STEP_MS;
-    if (ticks < 5) ticks = 5;
-
-    portENTER_CRITICAL(&g_servo_mux);
-    g_track_target_l = left_target;
-    g_track_target_r = right_target;
-    g_track_run_ticks = ticks;
-    g_track_brake_ticks = 0;
-    portEXIT_CRITICAL(&g_servo_mux);
+    g_track_req_seq.fetch_add(1);
 }
 
 static void StaggeredServoTask(void* arg) {
-    vTaskDelay(pdMS_TO_TICKS(2500));
+    vTaskDelay(pdMS_TO_TICKS(3000));
 
-    // 开机仅将 1~4 号上半身舵机轻柔归中并释放；5/6 号履带保持断电防误窜
+    // 开机仅对 1~4 号 180° 定位舵机错峰归中；5/6 号 360° 舵机直接保持断电静默
     for (int i = 0; i < SERVO_UPPER_NUM; i++) {
         ServoWriteAngle(i, 90);
-        vTaskDelay(pdMS_TO_TICKS(150));
+        vTaskDelay(pdMS_TO_TICKS(200));
         ServoDetach(i);
+        vTaskDelay(pdMS_TO_TICKS(60));
     }
-    g_servos[GEAR_LEFT_IDX].current_angle = 90 + GEAR_LEFT_STOP_TRIM;
-    g_servos[GEAR_RIGHT_IDX].current_angle = 90 + GEAR_RIGHT_STOP_TRIM;
+    ServoDetach(GEAR_LEFT_IDX);
+    ServoDetach(GEAR_RIGHT_IDX);
 
+    int active_upper_idx = -1;
+    bool track_active = false;
+    int track_mode = kTrackStop;
+    int track_total_ticks = 0;
+    int track_tick = 0;
+    int track_stagger_ticks = 0;
+    int left_cur_spd = 0;
+    int right_cur_spd = 0;
+    int last_track_seq = g_track_req_seq.load();
+
+    int cooldown_ticks = 0;
     int auto_reset_ticks = 0;
     int idle_listen_ticks = 0;
+    int touch_hold_ticks = 0;
+    bool touch_long_triggered = false;
+
     constexpr int kAutoListenTicks = AUTO_LISTEN_RETRY_MS / SERVO_STEP_MS;
+    constexpr bool kStrictSinglePower = (GEAR_360_STRICT_SINGLE_POWER != 0);
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(SERVO_STEP_MS));
 
         DeviceState cur_state = Application::GetInstance().GetDeviceState();
-        if (cur_state == kDeviceStateStarting ||
-            cur_state == kDeviceStateWifiConfiguring) {
+        if (cur_state == kDeviceStateStarting) {
             idle_listen_ticks = 0;
-            vTaskDelay(pdMS_TO_TICKS(500));
+            touch_hold_ticks = 0;
+            touch_long_triggered = false;
+            vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
 
-        // 开机常驻聆听守卫：回到 Idle 待机态满 2 秒自动拉起聆听防止休眠
+        // 0. 头顶触摸传感器长按 5 秒检测（任何联网/对话状态下均随时响应，方便外出换连 WiFi）
+        bool touch_now = (gpio_get_level(SENSOR_TOUCH_GPIO) == 1);
+        bool touch_short_released = false;
+        if (touch_now) {
+            touch_hold_ticks++;
+            if (touch_hold_ticks == TOUCH_HINT_TICKS && !touch_long_triggered &&
+                cur_state != kDeviceStateWifiConfiguring) {
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetChatMessage("system", "再按2秒进入WiFi配网...");
+                    }
+                });
+            } else if (touch_hold_ticks >= TOUCH_WIFI_CONFIG_TICKS && !touch_long_triggered) {
+                touch_long_triggered = true;
+                StartTrack360Move(kTrackStop, 0);
+                for (int i = 0; i < SERVO_UPPER_NUM; i++) {
+                    SetServoTargetSafe(i, 90);
+                }
+                if (cur_state != kDeviceStateWifiConfiguring) {
+                    Application::GetInstance().Schedule([]() {
+                        auto display = Board::GetInstance().GetDisplay();
+                        if (display) {
+                            display->SetChatMessage("system", "正在进入WiFi配网模式...");
+                        }
+                        if (g_board_instance) {
+                            g_board_instance->TriggerWifiConfig();
+                        }
+                    });
+                }
+            }
+        } else {
+            if (!touch_long_triggered && touch_hold_ticks >= 2 && touch_hold_ticks < TOUCH_PAT_MAX_TICKS) {
+                touch_short_released = true;
+            }
+            touch_hold_ticks = 0;
+            touch_long_triggered = false;
+        }
+
+        if (cur_state == kDeviceStateWifiConfiguring) {
+            idle_listen_ticks = 0;
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        // 开机常驻聆听守卫：回到 Idle 待机态满 2 秒自动拉起聆听
         if (g_keep_listening.load() && cur_state == kDeviceStateIdle) {
             idle_listen_ticks++;
             if (idle_listen_ticks >= kAutoListenTicks) {
@@ -1021,108 +1076,195 @@ static void StaggeredServoTask(void* arg) {
             idle_listen_ticks = 0;
         }
 
-        // 1. 上半身 1~4 号舵机：全部同步平滑插值，到位保持 200ms 后各自释放 PWM
-        bool upper_busy = false;
-        for (int i = 0; i < SERVO_UPPER_NUM; i++) {
-            portENTER_CRITICAL(&g_servo_mux);
-            int target = g_servos[i].target_angle;
-            portEXIT_CRITICAL(&g_servo_mux);
+        // 1. 接收新的 360° 底盘定时运动指令
+        int cur_seq = g_track_req_seq.load();
+        if (cur_seq != last_track_seq) {
+            last_track_seq = cur_seq;
+            int req_mode = g_track_req_mode.load();
+            int req_ms   = g_track_req_ms.load();
 
-            EspIdfServo &s = g_servos[i];
-            if (s.current_angle != target) {
-                int diff = target - s.current_angle;
-                s.current_angle += (std::abs(diff) <= SERVO_MAX_STEP_DEG)
-                    ? diff : ((diff > 0) ? SERVO_MAX_STEP_DEG : -SERVO_MAX_STEP_DEG);
-                s.hold_counter = 0;
-                ServoWriteAngle(i, s.current_angle);
-                upper_busy = true;
-            } else if (s.is_attached) {
-                s.hold_counter++;
-                if (s.hold_counter >= SERVO_HOLD_TICKS) {
-                    ServoDetach(i);
-                    s.hold_counter = 0;
-                } else {
-                    upper_busy = true;
-                }
-            }
-        }
-
-        // 2. 底部 5/6 号双履带：同步斜坡软启动 + 定时自动刹车释放
-        int run_ticks, brake_ticks, tgt_l, tgt_r;
-        portENTER_CRITICAL(&g_servo_mux);
-        run_ticks = g_track_run_ticks;
-        brake_ticks = g_track_brake_ticks;
-        tgt_l = g_track_target_l;
-        tgt_r = g_track_target_r;
-        if (g_track_run_ticks > 0) {
-            g_track_run_ticks--;
-            if (g_track_run_ticks == 0) {
-                g_track_brake_ticks = 2;  // 计时结束，进入 40ms 中位刹车
-            }
-        } else if (g_track_brake_ticks > 0) {
-            g_track_brake_ticks--;
-        }
-        portEXIT_CRITICAL(&g_servo_mux);
-
-        bool track_busy = false;
-        if (run_ticks > 0) {
-            auto ramp_to = [](int cur, int tgt) -> int {
-                int diff = tgt - cur;
-                if (std::abs(diff) <= GEAR_SPEED_RAMP_STEP) return tgt;
-                return cur + ((diff > 0) ? GEAR_SPEED_RAMP_STEP : -GEAR_SPEED_RAMP_STEP);
-            };
-            g_servos[GEAR_LEFT_IDX].current_angle = ramp_to(g_servos[GEAR_LEFT_IDX].current_angle, tgt_l);
-            g_servos[GEAR_RIGHT_IDX].current_angle = ramp_to(g_servos[GEAR_RIGHT_IDX].current_angle, tgt_r);
-            ServoWriteAngle(GEAR_LEFT_IDX, g_servos[GEAR_LEFT_IDX].current_angle);
-            ServoWriteAngle(GEAR_RIGHT_IDX, g_servos[GEAR_RIGHT_IDX].current_angle);
-            track_busy = true;
-        } else if (brake_ticks > 0) {
-            g_servos[GEAR_LEFT_IDX].current_angle = 90 + GEAR_LEFT_STOP_TRIM;
-            g_servos[GEAR_RIGHT_IDX].current_angle = 90 + GEAR_RIGHT_STOP_TRIM;
-            ServoWriteAngle(GEAR_LEFT_IDX, g_servos[GEAR_LEFT_IDX].current_angle);
-            ServoWriteAngle(GEAR_RIGHT_IDX, g_servos[GEAR_RIGHT_IDX].current_angle);
-            track_busy = true;
-        } else {
             ServoDetach(GEAR_LEFT_IDX);
             ServoDetach(GEAR_RIGHT_IDX);
+            track_active = false;
+            left_cur_spd = 0;
+            right_cur_spd = 0;
+
+            if (req_mode == kTrackStop || req_ms <= 0) {
+                track_mode = kTrackStop;
+                track_total_ticks = 0;
+                track_tick = 0;
+            } else {
+                track_mode = req_mode;
+                track_total_ticks = req_ms / SERVO_STEP_MS;
+                if (track_total_ticks < 15) track_total_ticks = 15;
+                track_tick = 0;
+                track_stagger_ticks = track_total_ticks / 3;
+                if (track_stagger_ticks > GEAR_360_STAGGER_TICKS) {
+                    track_stagger_ticks = GEAR_360_STAGGER_TICKS;
+                }
+                cooldown_ticks = SERVO_COOLDOWN_TICKS;
+            }
         }
 
-        // 3. 传感器交互与自动归位（在 Idle 或 Listening 态响应）
+        // 2. 空闲调度：优先执行 1~4 号上半身动作，完成后再启动 5/6 号 360° 履带
+        if (active_upper_idx == -1 && !track_active) {
+            if (cooldown_ticks > 0) {
+                cooldown_ticks--;
+                continue;
+            }
+            for (int i = 0; i < SERVO_UPPER_NUM; i++) {
+                if (g_servos[i].current_angle != g_servos[i].target_angle) {
+                    active_upper_idx = i;
+                    g_servos[i].hold_counter = 0;
+                    break;
+                }
+            }
+            if (active_upper_idx == -1 && track_mode != kTrackStop) {
+                track_active = true;
+                track_tick = 0;
+                left_cur_spd = 0;
+                right_cur_spd = 0;
+            }
+        }
+
+        // 3. 上半身 1~4 号 180° 舵机错峰驱动
+        if (active_upper_idx != -1) {
+            EspIdfStaggeredServo &s = g_servos[active_upper_idx];
+            if (s.current_angle != s.target_angle) {
+                int diff = s.target_angle - s.current_angle;
+                s.current_angle += (std::abs(diff) <= SERVO_MAX_STEP_DEG) ? diff : ((diff > 0) ? SERVO_MAX_STEP_DEG : -SERVO_MAX_STEP_DEG);
+                ServoWriteAngle(active_upper_idx, s.current_angle);
+            } else {
+                s.hold_counter++;
+                if (s.hold_counter >= SERVO_HOLD_TICKS) {
+                    ServoDetach(active_upper_idx);
+                    active_upper_idx = -1;
+                    cooldown_ticks = SERVO_COOLDOWN_TICKS;
+                }
+            }
+            continue;
+        }
+
+        // 4. 5/6 号 360° 连续旋转履带定时驱动（油门 60 + 错峰软启动）
+        if (track_active) {
+            int dirL = 0;
+            int dirR = 0;
+            switch (track_mode) {
+                case kTrackForward:   dirL =  1; dirR =  1; break;
+                case kTrackBackward:  dirL = -1; dirR = -1; break;
+                case kTrackTurnLeft:  dirL = -1; dirR =  1; break;
+                case kTrackTurnRight: dirL =  1; dirR = -1; break;
+                default:              dirL =  0; dirR =  0; break;
+            }
+
+            if (kStrictSinglePower) {
+                constexpr int kAltOnTicks   = GEAR_360_ALT_ON_MS / SERVO_STEP_MS;
+                constexpr int kAltDeadTicks = GEAR_360_ALT_DEAD_MS / SERVO_STEP_MS;
+                constexpr int kHalfPeriod   = kAltOnTicks + kAltDeadTicks;
+                constexpr int kFullPeriod   = kHalfPeriod * 2;
+                int phase = track_tick % kFullPeriod;
+
+                if (phase < kAltOnTicks) {
+                    if (g_servos[GEAR_RIGHT_IDX].is_attached) ServoDetach(GEAR_RIGHT_IDX);
+                    right_cur_spd = 0;
+                    left_cur_spd += GEAR_360_RAMP_STEP;
+                    if (left_cur_spd > GEAR_360_SPEED_OFFSET) left_cur_spd = GEAR_360_SPEED_OFFSET;
+                    ServoWriteAngle(GEAR_LEFT_IDX, CalcTrack360Angle(GEAR_LEFT_IDX, dirL, left_cur_spd));
+                } else if (phase < kHalfPeriod) {
+                    if (g_servos[GEAR_LEFT_IDX].is_attached) ServoDetach(GEAR_LEFT_IDX);
+                    if (g_servos[GEAR_RIGHT_IDX].is_attached) ServoDetach(GEAR_RIGHT_IDX);
+                    left_cur_spd = 0;
+                    right_cur_spd = 0;
+                } else if (phase < kHalfPeriod + kAltOnTicks) {
+                    if (g_servos[GEAR_LEFT_IDX].is_attached) ServoDetach(GEAR_LEFT_IDX);
+                    left_cur_spd = 0;
+                    right_cur_spd += GEAR_360_RAMP_STEP;
+                    if (right_cur_spd > GEAR_360_SPEED_OFFSET) right_cur_spd = GEAR_360_SPEED_OFFSET;
+                    ServoWriteAngle(GEAR_RIGHT_IDX, CalcTrack360Angle(GEAR_RIGHT_IDX, dirR, right_cur_spd));
+                } else {
+                    if (g_servos[GEAR_LEFT_IDX].is_attached) ServoDetach(GEAR_LEFT_IDX);
+                    if (g_servos[GEAR_RIGHT_IDX].is_attached) ServoDetach(GEAR_RIGHT_IDX);
+                    left_cur_spd = 0;
+                    right_cur_spd = 0;
+                }
+
+                track_tick++;
+                if (track_tick >= track_total_ticks && (phase == kFullPeriod - 1 || track_tick >= track_total_ticks + kFullPeriod)) {
+                    ServoDetach(GEAR_LEFT_IDX);
+                    ServoDetach(GEAR_RIGHT_IDX);
+                    track_active = false;
+                    track_mode = kTrackStop;
+                    left_cur_spd = 0;
+                    right_cur_spd = 0;
+                    cooldown_ticks = SERVO_COOLDOWN_TICKS;
+                }
+            } else {
+                int left_end_tick = track_total_ticks - track_stagger_ticks;
+
+                if (track_tick < left_end_tick) {
+                    left_cur_spd += GEAR_360_RAMP_STEP;
+                    if (left_cur_spd > GEAR_360_SPEED_OFFSET) left_cur_spd = GEAR_360_SPEED_OFFSET;
+                    ServoWriteAngle(GEAR_LEFT_IDX, CalcTrack360Angle(GEAR_LEFT_IDX, dirL, left_cur_spd));
+                } else if (g_servos[GEAR_LEFT_IDX].is_attached) {
+                    ServoDetach(GEAR_LEFT_IDX);
+                    left_cur_spd = 0;
+                }
+
+                if (track_tick >= track_stagger_ticks && track_tick < track_total_ticks) {
+                    right_cur_spd += GEAR_360_RAMP_STEP;
+                    if (right_cur_spd > GEAR_360_SPEED_OFFSET) right_cur_spd = GEAR_360_SPEED_OFFSET;
+                    ServoWriteAngle(GEAR_RIGHT_IDX, CalcTrack360Angle(GEAR_RIGHT_IDX, dirR, right_cur_spd));
+                } else if (g_servos[GEAR_RIGHT_IDX].is_attached) {
+                    ServoDetach(GEAR_RIGHT_IDX);
+                    right_cur_spd = 0;
+                }
+
+                track_tick++;
+                if (track_tick >= track_total_ticks) {
+                    ServoDetach(GEAR_LEFT_IDX);
+                    ServoDetach(GEAR_RIGHT_IDX);
+                    track_active = false;
+                    track_mode = kTrackStop;
+                    left_cur_spd = 0;
+                    right_cur_spd = 0;
+                    cooldown_ticks = SERVO_COOLDOWN_TICKS;
+                }
+            }
+            continue;
+        }
+
         if (cur_state != kDeviceStateIdle && cur_state != kDeviceStateListening) {
             continue;
         }
 
         if (auto_reset_ticks > 0) {
-            if (!upper_busy && !track_busy) {
-                auto_reset_ticks--;
-                if (auto_reset_ticks == 0) {
-                    for (int i = 0; i < SERVO_UPPER_NUM; i++) {
-                        SetServoTargetSafe(i, 90);
-                    }
-                    StopGearTracks();
-                    if (g_matrix_display) {
-                        g_matrix_display->SetGazeHint(0.0f);
-                    }
-                    Application::GetInstance().Schedule([]() {
-                        auto display = Board::GetInstance().GetDisplay();
-                        if (display) {
-                            display->SetEmotion("neutral");
-                        }
-                    });
+            auto_reset_ticks--;
+            if (auto_reset_ticks == 0) {
+                for (int i = 0; i < SERVO_UPPER_NUM; i++) {
+                    SetServoTargetSafe(i, 90);
                 }
+                if (g_matrix_display) {
+                    g_matrix_display->SetGazeHint(0.0f);
+                }
+                Application::GetInstance().Schedule([]() {
+                    auto display = Board::GetInstance().GetDisplay();
+                    if (display) {
+                        display->SetEmotion("neutral");
+                    }
+                });
             }
-        } else if (!upper_busy && !track_busy) {
-            bool touch_active = (gpio_get_level(SENSOR_TOUCH_GPIO) == 1);
+        } else if (!touch_now) {
+            // 仅在未按住触摸键时触发短摸头与红外避障，避免长按 5 秒配网期间误触发动作
             bool left_ir_active = (gpio_get_level(SENSOR_IR_LEFT_GPIO) == 0);
             bool right_ir_active = (gpio_get_level(SENSOR_IR_RIGHT_GPIO) == 0);
 
-            if (touch_active) {
+            if (touch_short_released) {
                 SetServoTargetSafe(0, 90);
                 SetServoTargetSafe(1, 65);
                 SetServoTargetSafe(2, 145);
                 SetServoTargetSafe(3, 35);
-                SetGearTrackSync(45, 0, 650);
-                auto_reset_ticks = 60;  // 动作完成后保持 1.2s 再自动归位
+                StartTrack360Move(kTrackForward, 700);
+                auto_reset_ticks = 75;
                 if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
 
                 Application::GetInstance().Schedule([]() {
@@ -1138,8 +1280,8 @@ static void StaggeredServoTask(void* arg) {
                 });
             } else if (left_ir_active && right_ir_active) {
                 SetServoTargetSafe(0, 90);
-                SetGearTrackSync(-45, 0, 700);
-                auto_reset_ticks = 60;
+                StartTrack360Move(kTrackBackward, 800);
+                auto_reset_ticks = 75;
                 if (g_matrix_display) g_matrix_display->SetGazeHint(0.0f);
 
                 Application::GetInstance().Schedule([]() {
@@ -1151,8 +1293,8 @@ static void StaggeredServoTask(void* arg) {
                 });
             } else if (left_ir_active) {
                 SetServoTargetSafe(0, 135);
-                SetGearTrackSync(45, 2, 500);
-                auto_reset_ticks = 60;
+                StartTrack360Move(kTrackTurnLeft, 550);
+                auto_reset_ticks = 75;
                 if (g_matrix_display) g_matrix_display->SetGazeHint(-3.0f);
 
                 Application::GetInstance().Schedule([]() {
@@ -1164,8 +1306,8 @@ static void StaggeredServoTask(void* arg) {
                 });
             } else if (right_ir_active) {
                 SetServoTargetSafe(0, 45);
-                SetGearTrackSync(45, 1, 500);
-                auto_reset_ticks = 60;
+                StartTrack360Move(kTrackTurnRight, 550);
+                auto_reset_ticks = 75;
                 if (g_matrix_display) g_matrix_display->SetGazeHint(3.0f);
 
                 Application::GetInstance().Schedule([]() {
@@ -1203,6 +1345,8 @@ static void InitStaggeredServosAndSensors() {
     ledc_timer_config(&timer_conf);
 
     for (int i = 0; i < SERVO_TOTAL_NUM; i++) {
+        // 先复位引脚功能（清除 GPIO 3 默认 JTAG 等复用），再绑定 LEDC PWM 通道
+        gpio_reset_pin(g_servos[i].pin);
         ledc_channel_config_t ch_conf = {};
         ch_conf.gpio_num = g_servos[i].pin;
         ch_conf.speed_mode = LEDC_LOW_SPEED_MODE;
@@ -1214,24 +1358,35 @@ static void InitStaggeredServosAndSensors() {
     }
 
     McpServer::GetInstance().AddTool("self.servo.set_angles",
-        "控制机器人上半身四舵机同步转动与底部双齿轮履带(gear_sync)同步驱动。"
-        "参数说明: head_lr为头左右(30~150)；head_ud为头上下(55~125)；"
-        "left_hand为左手(20~160)；right_hand为右手(20~160)；"
-        "gear_sync为底部双齿轮直行参数(90=停止, 150=前进, 30=后退)。",
+        "控制机器人上半身四路180度定位舵机错峰转动。"
+        "参数说明: head_lr为头左右(30~150, 90居中)；head_ud为头上下(55~125, 90居中)；"
+        "left_hand为左手(20~160, 90自然下垂)；right_hand为右手(20~160, 90自然下垂)。",
         PropertyList({
             Property("head_lr", kPropertyTypeInteger, 90, 30, 150),
             Property("head_ud", kPropertyTypeInteger, 90, 55, 125),
             Property("left_hand", kPropertyTypeInteger, 90, 20, 160),
-            Property("right_hand", kPropertyTypeInteger, 90, 20, 160),
-            Property("gear_sync", kPropertyTypeInteger, 90, 20, 160)
+            Property("right_hand", kPropertyTypeInteger, 90, 20, 160)
         }),
         [](const PropertyList& properties) -> ReturnValue {
             SetServoTargetSafe(0, properties["head_lr"].value<int>());
             SetServoTargetSafe(1, properties["head_ud"].value<int>());
             SetServoTargetSafe(2, properties["left_hand"].value<int>());
             SetServoTargetSafe(3, properties["right_hand"].value<int>());
-            int sync_val = properties["gear_sync"].value<int>();
-            SetGearTrackSync(sync_val - 90, 0);
+            return true;
+        });
+
+    McpServer::GetInstance().AddTool("self.chassis.move",
+        "控制底盘5号和6号360度连续旋转履带定时移动。"
+        "direction取值: 0=立即停止, 1=前进, 2=后退, 3=原地左转, 4=原地右转；"
+        "duration_ms为持续运行毫秒数(300~4000, 默认1200)。",
+        PropertyList({
+            Property("direction", kPropertyTypeInteger, 1, 0, 4),
+            Property("duration_ms", kPropertyTypeInteger, 1200, 300, 4000)
+        }),
+        [](const PropertyList& properties) -> ReturnValue {
+            int dir = properties["direction"].value<int>();
+            int dur = properties["duration_ms"].value<int>();
+            StartTrack360Move(dir, dur);
             return true;
         });
 
@@ -1260,7 +1415,7 @@ static void InitStaggeredServosAndSensors() {
             return true;
         });
 
-    xTaskCreate(StaggeredServoTask, "servo_sync", 4096, nullptr, 2, nullptr);
+    xTaskCreate(StaggeredServoTask, "servo_stagger", 4096, nullptr, 2, nullptr);
 }
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
@@ -1378,12 +1533,13 @@ private:
     }
 
     void InitializeTools() {
-        // static LampController lamp(LAMP_GPIO); // 已释放 GPIO 18 给右侧红外避障模块
+        // static LampController lamp(LAMP_GPIO); // 释放 GPIO 18 给右侧红外避障模块
     }
 
 public:
     CompactWifiBoardLCD() :
         boot_button_(BOOT_BUTTON_GPIO) {
+        g_board_instance = this;
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
@@ -1396,9 +1552,9 @@ public:
         InitStaggeredServosAndSensors();
 
         McpServer::GetInstance().AddTool("self.servo.do_action",
-            "控制机器人做出连贯肢体与底盘双履带同步软启动动作。action_type取值："
+            "控制机器人做出连贯肢体与360度履带底盘定时动作。action_type取值："
             "1=点头, 2=摇头, 3=举左手, 4=举右手, 5=双手欢呼, "
-            "6=底盘双齿轮前进, 7=底盘双齿轮后退, 8=原地左转, 9=原地右转, 0=全部立正归位。",
+            "6=底盘前进(1.2秒), 7=底盘后退(1.2秒), 8=原地左转(0.6秒), 9=原地右转(0.6秒), 0=全部立正并立即停车。",
             PropertyList({
                 Property("action_type", kPropertyTypeInteger, 0, 9)
             }),
@@ -1415,25 +1571,29 @@ public:
                         SetServoTargetSafe(3, 30);
                         break;
                     case 6:
-                        SetGearTrackSync(65, 0);
+                        StartTrack360Move(kTrackForward, 1200);
                         break;
                     case 7:
-                        SetGearTrackSync(-65, 0);
+                        StartTrack360Move(kTrackBackward, 1200);
                         break;
                     case 8:
-                        SetGearTrackSync(55, 1);
+                        StartTrack360Move(kTrackTurnLeft, 600);
                         break;
                     case 9:
-                        SetGearTrackSync(55, 2);
+                        StartTrack360Move(kTrackTurnRight, 600);
                         break;
                     case 0:
                     default:
                         for (int i = 0; i < SERVO_UPPER_NUM; i++) SetServoTargetSafe(i, 90);
-                        SetGearTrackSync(0, 0);
+                        StartTrack360Move(kTrackStop, 0);
                         break;
                 }
                 return true;
             });
+    }
+
+    void TriggerWifiConfig() {
+        EnterWifiConfigMode();
     }
 
     virtual Led* GetLed() override {
