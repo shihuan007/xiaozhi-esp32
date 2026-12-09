@@ -833,6 +833,7 @@ private:
 
 class CompactWifiBoardLCD;
 static CompactWifiBoardLCD* g_board_instance = nullptr;
+static void TriggerBoardWifiConfig();
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
 static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 
@@ -1040,9 +1041,7 @@ static void StaggeredServoTask(void* arg) {
                         if (display) {
                             display->SetChatMessage("system", "正在进入WiFi配网模式...");
                         }
-                        if (g_board_instance) {
-                            g_board_instance->TriggerWifiConfig();
-                        }
+                        TriggerBoardWifiConfig();
                     });
                 }
             }
@@ -1624,5 +1623,11 @@ public:
         return nullptr;
     }
 };
+
+static void TriggerBoardWifiConfig() {
+    if (g_board_instance) {
+        g_board_instance->TriggerWifiConfig();
+    }
+}
 
 DECLARE_BOARD(CompactWifiBoardLCD);
