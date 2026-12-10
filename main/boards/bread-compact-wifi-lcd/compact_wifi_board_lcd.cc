@@ -28,6 +28,7 @@
 #include "lamp_controller.h"
 #include "led/single_led.h"
 #include "bio_robot_core.hpp"
+#include "bmi160_imu_provider.hpp"
 
 #define TAG "CompactWifiBoardLCD"
 
@@ -847,11 +848,12 @@ private:
     std::atomic<int>  theme_color_{0};
 };
 
-// ==================== 板级与 BioRobot 桥接实现 ====================
+// ==================== 板级与 BioRobot / BMI160 桥接实现 ====================
 class CompactWifiBoardLCD;
 static CompactWifiBoardLCD* g_board_instance = nullptr;
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
 static bio_robot::BioRobotController g_bio_robot;
+static bio_robot::Bmi160ImuProvider g_bmi160_imu;
 static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 static void TriggerBoardWifiConfig();
 
@@ -1054,8 +1056,10 @@ private:
         pins.ir_right         = BIO_IR_RIGHT_GPIO;
 
         g_bio_robot.AttachBridge(&g_bio_bridge);
-        // 后续接入 6 轴 IMU 或 V2 4 线视觉模块时，仅需在此挂载：
-        // g_bio_robot.AttachImuProvider(&g_imu_provider);
+        if (g_bmi160_imu.Init(BIO_EXT_I2C_SDA_GPIO, BIO_EXT_I2C_SCL_GPIO)) {
+            g_bio_robot.AttachImuProvider(&g_bmi160_imu);
+        }
+        // 后续接入 V2 4 线视觉模块时，仅需在此挂载：
         // g_bio_robot.AttachVisionProvider(&g_vision_provider);
 
         if (g_bio_robot.Init(pins)) {
