@@ -297,8 +297,8 @@
 
 // ==================== V1 可选扩展与 V2 4 线视觉预留引脚 ====================
 #define BIO_BATTERY_ADC_GPIO    GPIO_NUM_9    // 仅剩的 ADC1 引脚（留给 2S 电池分压采样）
-#define BIO_EXT_I2C_SDA_GPIO    GPIO_NUM_11   // 共享 I2C SDA（V1 6轴IMU + V2 4线视觉模块）
-#define BIO_EXT_I2C_SCL_GPIO    GPIO_NUM_13   // 共享 I2C SCL（V1 6轴IMU + V2 4线视觉模块）
+#define BIO_EXT_I2C_SDA_GPIO    GPIO_NUM_38   // 共享 I2C SDA（已改至空旷焊盘，接 V1 6轴IMU + V2 4线视觉）
+#define BIO_EXT_I2C_SCL_GPIO    GPIO_NUM_39   // 共享 I2C SCL（已改至空旷焊盘，接 V1 6轴IMU + V2 4线视觉）
 
 #define LAMP_GPIO               GPIO_NUM_NC   // 保持禁用，避免占用 GPIO 18 右侧红外
 
