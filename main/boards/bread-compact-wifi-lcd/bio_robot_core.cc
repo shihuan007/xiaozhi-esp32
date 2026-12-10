@@ -59,7 +59,6 @@ bool MotionEngine::Init(const RobotPinConfig& pins) {
         ch_cfg.gpio_num   = gpios[i];
         ch_cfg.speed_mode = LEDC_LOW_SPEED_MODE;
         ch_cfg.channel    = channels[i];
-        ch_cfg.intr_type  = LEDC_INTR_DISABLE;
         ch_cfg.timer_sel  = LEDC_TIMER_1;
         ch_cfg.duty       = 0;
         ch_cfg.hpoint     = 0;
@@ -290,7 +289,7 @@ bool BioRobotController::Init(const RobotPinConfig& pins) {
     io.mode         = GPIO_MODE_INPUT;
     io.pin_bit_mask = (1ULL << pins_.touch_ttp223);
     io.pull_down_en = GPIO_PULLDOWN_ENABLE;
-    io.pull_up_en   = GPIO_PULLDOWN_DISABLE;
+    io.pull_up_en   = GPIO_PULLUP_DISABLE;
     gpio_config(&io);
 
     // 左右双红外：低电平触发，内部上拉
