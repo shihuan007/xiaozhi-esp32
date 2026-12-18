@@ -14,6 +14,14 @@ namespace bio_robot {
 static const char* TAG = "BioRobot";
 static constexpr uint32_t kPwmMaxDuty = 16383U;  // 14-bit @ 50Hz
 
+// 触摸防粘连武装 + 10秒长按配网 + 红外抗干扰消抖辅助状态（不改动 bio_robot_core.hpp 类结构）
+static bool    s_touch_armed             = false;
+static int64_t s_touch_low_start_ms      = 0;
+static bool    s_touch_hint_8s_fired     = false;
+static int64_t s_touch_cooldown_until_ms = 0;
+static int     s_ir_l_stable_ticks       = 0;
+static int     s_ir_r_stable_ticks       = 0;
+
 static inline float ClampF(float v, float lo, float hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
@@ -220,7 +228,7 @@ void MotionEngine::EmergencyStopAll() {
 }
 
 void MotionEngine::Tick(int64_t now_ms) {
-    // 1. 上半身 1~4 号 S 型缓动插值 + 静止 2 秒自动卸力
+    // 1. 上半身 1~4 号 S 型缓动插值 + 静止 1.8 秒自动卸力
     for (int i = 0; i < 4; ++i) {
         auto& p = pos_[i];
         if (p.moving && now_ms >= p.start_ms) {
@@ -298,6 +306,14 @@ bool BioRobotController::Init(const RobotPinConfig& pins) {
     io.pull_up_en   = GPIO_PULLUP_ENABLE;
     gpio_config(&io);
 
+    // 初始化防粘连触摸与红外消抖状态
+    s_touch_armed             = false;
+    s_touch_low_start_ms      = 0;
+    s_touch_hint_8s_fired     = false;
+    s_touch_cooldown_until_ms = 0;
+    s_ir_l_stable_ticks       = 0;
+    s_ir_r_stable_ticks       = 0;
+
     cmd_queue_ = xQueueCreate(16, sizeof(ExtCmd));
     LoadMemoryFromNvs();
 
@@ -329,17 +345,25 @@ void BioRobotController::Loop50Hz() {
         int64_t now = NowMs();
         SysState sys_state = bridge_ ? bridge_->GetSysState() : SysState::IDLE;
 
-        // 0. 触摸检测（含 5 秒 Wi-Fi 配网，任何联网状态下均有效）
-        if (sys_state != SysState::STARTING) {
-            PollTouchWithWifiConfig(now, sys_state);
-        }
-
+        // 启动或配网态下重置触摸武装与红外消抖，防止退出配网瞬间误触发
         if (sys_state == SysState::STARTING || sys_state == SysState::WIFI_CONFIG) {
-            idle_listen_start_ = 0;
+            idle_listen_start_    = 0;
+            s_touch_armed         = false;
+            s_touch_low_start_ms  = 0;
+            s_touch_hint_8s_fired = false;
+            touch_prev_           = false;
+            touch_purr_fired_     = false;
+            touch_hint_fired_     = false;
+            touch_wifi_fired_     = false;
+            s_ir_l_stable_ticks   = 0;
+            s_ir_r_stable_ticks   = 0;
             motion_.Tick(now);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+
+        // 0. 防粘连触摸检测（含短拍/双击免打扰/揉摸呼噜/长按 10 秒进入 Wi-Fi 配网）
+        PollTouchWithWifiConfig(now, sys_state);
 
         // 监测从 Idle 切入 Connecting/Listening 时的瞬时反射
         if (last_sys_state_ != sys_state) {
@@ -356,10 +380,42 @@ void BioRobotController::Loop50Hz() {
         // 1. 消费外部队列指令（云端情绪、电量、MCP 主动控制）
         PollExternalCommands(now);
 
-        // 2. 传感器轮询、动作回正与自治关怀
+        // 2. 六轴 IMU 全程 50Hz 采样（保证说话/行走时重力滤波连续，侧翻立即停机）+ 红外视觉轮询
         if (!safety_locked_) {
-            if (sys_state == SysState::IDLE || sys_state == SysState::LISTENING) {
+            bool imu_preempted = false;
+            if (imu_) {
+                ImuGesture g = imu_->PollGesture(now);
+                if (g == ImuGesture::TIP_OVER) {
+                    motion_.EmergencyStopAll();
+                    TryPreempt(Priority::P0_SAFETY, BehaviorId::SAFETY_LOCK, 2200, now);
+                    EmitEmotion(EmotionExpr::SURPRISED, 0.0f);
+                    if (bridge_) bridge_->OnChatMessage("哎呀我倒啦，扶我起来~");
+                    imu_preempted = true;
+                } else if (sys_state == SysState::IDLE || sys_state == SysState::LISTENING) {
+                    if (g == ImuGesture::PICK_UP) {
+                        last_interact_ms_ = now;
+                        TryPreempt(Priority::P1_PHYSICAL, BehaviorId::IMU_PICKUP, 1800, now);
+                        if (bridge_) bridge_->OnChatMessage("哇，被抱起来啦~");
+                        imu_preempted = true;
+                    } else if (g == ImuGesture::SHAKE_DIZZY) {
+                        last_interact_ms_ = now;
+                        mem_.mood_score = (mem_.mood_score > -50) ? (mem_.mood_score - 3) : -50;
+                        TryPreempt(Priority::P1_PHYSICAL, BehaviorId::IMU_DIZZY, 2800, now);
+                        if (bridge_) bridge_->OnChatMessage("别晃啦，头好晕呀~");
+                        imu_preempted = true;
+                    } else if (g == ImuGesture::DESK_TAP) {
+                        last_interact_ms_ = now;
+                        TryPreempt(Priority::P2_VOICE_REFLEX, BehaviorId::REFLEX_WAKE, 1200, now);
+                        imu_preempted = true;
+                    }
+                }
+            }
+
+            if (!imu_preempted && (sys_state == SysState::IDLE || sys_state == SysState::LISTENING)) {
                 PollSensorsAndVision(now);
+            } else if (sys_state != SysState::IDLE && sys_state != SysState::LISTENING) {
+                s_ir_l_stable_ticks = 0;
+                s_ir_r_stable_ticks = 0;
             }
             UpdateBehaviorPlayback(now);
             UpdateAmbientAndCare(now, sys_state);
@@ -499,19 +555,37 @@ void BioRobotController::PollExternalCommands(int64_t now_ms) {
 void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_state) {
     bool touch_now = (gpio_get_level(pins_.touch_ttp223) == 1);
 
+    // 防粘连武装：开机或配网退出后，必须连续检测到 200ms 低电平才武装
+    // 若 TTP223 上电卡高电平或误焊自锁，不会触发 10 秒配网也不会屏蔽红外与舵机
+    if (!s_touch_armed) {
+        if (!touch_now) {
+            if (s_touch_low_start_ms == 0) s_touch_low_start_ms = now_ms;
+            if ((now_ms - s_touch_low_start_ms) >= 200) {
+                s_touch_armed = true;
+            }
+        } else {
+            s_touch_low_start_ms = 0;
+        }
+        touch_prev_ = false;
+        return;
+    }
+
     if (touch_now) {
+        s_touch_low_start_ms = 0;
         if (!touch_prev_) {
-            touch_down_ms_    = now_ms;
-            touch_purr_fired_ = false;
-            touch_hint_fired_ = false;
-            touch_wifi_fired_ = false;
+            touch_down_ms_        = now_ms;
+            touch_purr_fired_     = false;
+            touch_hint_fired_     = false;
+            s_touch_hint_8s_fired = false;
+            touch_wifi_fired_     = false;
         }
         int64_t held_ms = now_ms - touch_down_ms_;
 
-        // 1. 持续揉摸区间（0.65s ~ 2.6s）：触发治愈眯眼呼噜
+        // 1. 持续揉摸区间（0.65s ~ 2.8s）：触发治愈眯眼呼噜
         if (held_ms >= 650 && held_ms < 2800 && !touch_purr_fired_ &&
-            sys_state != SysState::WIFI_CONFIG && !safety_locked_) {
+            now_ms >= s_touch_cooldown_until_ms && !safety_locked_) {
             touch_purr_fired_ = true;
+            s_touch_cooldown_until_ms = now_ms + 2000;
             last_interact_ms_ = now_ms;
             mem_.bond_level = (mem_.bond_level < 100) ? (mem_.bond_level + 2) : 100;
             mem_.mood_score = (mem_.mood_score < 50)  ? (mem_.mood_score + 4) : 50;
@@ -519,39 +593,50 @@ void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_st
             if (bridge_) bridge_->OnChatMessage("好舒服呀，继续摸摸~");
         }
 
-        // 2. 长按满 3.0 秒：显示 Wi-Fi 配网倒计时提示
-        if (held_ms >= 3000 && !touch_hint_fired_ && sys_state != SysState::WIFI_CONFIG) {
+        // 2. 长按满 5.0 秒：首段倒计时提示
+        if (held_ms >= 5000 && !touch_hint_fired_) {
             touch_hint_fired_ = true;
+            if (bridge_) bridge_->OnChatMessage("继续按住5秒进入WiFi配网...");
+        }
+
+        // 3. 长按满 8.0 秒：末段倒计时提示
+        if (held_ms >= 8000 && !s_touch_hint_8s_fired) {
+            s_touch_hint_8s_fired = true;
             if (bridge_) bridge_->OnChatMessage("再按2秒进入WiFi配网...");
         }
 
-        // 3. 长按满 5.0 秒：全机回中并触发 Wi-Fi 配网
-        if (held_ms >= 5000 && !touch_wifi_fired_) {
+        // 4. 长按满 10.0 秒：全机回中并触发 Wi-Fi 配网，同时立即解除武装防重入
+        if (held_ms >= 10000 && !touch_wifi_fired_) {
             touch_wifi_fired_ = true;
+            s_touch_armed = false;
+            s_touch_low_start_ms = 0;
             motion_.StopTrack();
             motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 400, now_ms);
-            if (sys_state != SysState::WIFI_CONFIG && bridge_) {
+            if (bridge_) {
                 bridge_->OnChatMessage("正在进入WiFi配网模式...");
                 bridge_->OnRequestWifiConfig();
             }
         }
     } else if (touch_prev_) {
         int64_t held_ms = now_ms - touch_down_ms_;
-        if (!touch_wifi_fired_ && !touch_hint_fired_ && !touch_purr_fired_ &&
-            held_ms >= 40 && held_ms <= 550 && sys_state != SysState::WIFI_CONFIG && !safety_locked_) {
+        // 100ms 消抖过滤杂波毛刺；0.1s ~ 0.6s 释放识别为单击摸头或双击免打扰
+        if (!touch_wifi_fired_ && !touch_hint_fired_ && !s_touch_hint_8s_fired && !touch_purr_fired_ &&
+            held_ms >= 100 && held_ms <= 600 && !safety_locked_) {
             last_interact_ms_ = now_ms;
-            if ((now_ms - touch_last_tap_ms_) <= 500) {
+            if (touch_last_tap_ms_ > 0 && (now_ms - touch_last_tap_ms_) <= 550) {
                 // 双击头顶：一键切换办公免打扰模式
                 touch_last_tap_ms_ = 0;
+                s_touch_cooldown_until_ms = now_ms + 1500;
                 mem_.focus_mode = mem_.focus_mode ? 0 : 1;
                 SaveMemoryToNvs();
                 EmitEmotion(mem_.focus_mode ? EmotionExpr::SLEEPY : EmotionExpr::WINKING, 0.0f);
                 if (bridge_) {
                     bridge_->OnChatMessage(mem_.focus_mode ? "已开启办公免打扰" : "已恢复日常陪伴");
                 }
-            } else {
+            } else if (now_ms >= s_touch_cooldown_until_ms) {
                 // 单击轻拍：开心摸头 + 待机时拉起对话
                 touch_last_tap_ms_ = now_ms;
+                s_touch_cooldown_until_ms = now_ms + 1200;
                 mem_.mood_score = (mem_.mood_score < 50) ? (mem_.mood_score + 2) : 50;
                 TryPreempt(Priority::P1_PHYSICAL, BehaviorId::TOUCH_PAT, 1600, now_ms);
                 if (bridge_) {
@@ -562,40 +647,17 @@ void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_st
                 }
             }
         }
-        touch_purr_fired_ = false;
-        touch_hint_fired_ = false;
-        touch_wifi_fired_ = false;
+        touch_purr_fired_     = false;
+        touch_hint_fired_     = false;
+        s_touch_hint_8s_fired = false;
+        touch_wifi_fired_     = false;
     }
 
     touch_prev_ = touch_now;
 }
 
 void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
-    // 1. V1 可选 6 轴 IMU 体感（插上自动生效）
-    if (imu_) {
-        ImuGesture g = imu_->PollGesture(now_ms);
-        if (g == ImuGesture::TIP_OVER) {
-            motion_.EmergencyStopAll();
-            TryPreempt(Priority::P0_SAFETY, BehaviorId::SAFETY_LOCK, 2200, now_ms);
-            if (bridge_) bridge_->OnChatMessage("哎呀我倒啦，扶我起来~");
-            return;
-        } else if (g == ImuGesture::PICK_UP) {
-            last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::IMU_PICKUP, 1800, now_ms);
-            return;
-        } else if (g == ImuGesture::SHAKE_DIZZY) {
-            last_interact_ms_ = now_ms;
-            mem_.mood_score = (mem_.mood_score > -50) ? (mem_.mood_score - 3) : -50;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::IMU_DIZZY, 2800, now_ms);
-            return;
-        } else if (g == ImuGesture::DESK_TAP) {
-            last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P2_VOICE_REFLEX, BehaviorId::REFLEX_WAKE, 1200, now_ms);
-            return;
-        }
-    }
-
-    // 2. V2 4 线视觉模块优先通道（插上即无缝接管 LookTarget 与手势）
+    // 1. V2 4 线视觉模块优先通道（插上即无缝接管 LookTarget 与手势）
     if (vision_) {
         VisionGesture vg = VisionGesture::NONE;
         if (vision_->PollVision(look_target_, vg, now_ms)) {
@@ -613,12 +675,20 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         }
     }
 
-    // 按住触摸配网期间屏蔽红外误触
-    if (touch_prev_) return;
+    // 仅在有效按住触摸（已武装）期间屏蔽红外防误跑
+    if (touch_prev_) {
+        s_ir_l_stable_ticks = 0;
+        s_ir_r_stable_ticks = 0;
+        return;
+    }
 
-    // 3. V1 左右双红外近场雷达（支持挥手追视、双手害羞与单侧逗弄）
-    bool ir_l = (gpio_get_level(pins_.ir_left) == 0);
-    bool ir_r = (gpio_get_level(pins_.ir_right) == 0);
+    // 2. V1 左右双红外近场雷达（加 40ms 消抖过滤电源毛刺，支持挥手追视、双手害羞与单侧逗弄）
+    bool ir_l_raw = (gpio_get_level(pins_.ir_left) == 0);
+    bool ir_r_raw = (gpio_get_level(pins_.ir_right) == 0);
+    s_ir_l_stable_ticks = ir_l_raw ? (s_ir_l_stable_ticks < 2 ? s_ir_l_stable_ticks + 1 : 2) : 0;
+    s_ir_r_stable_ticks = ir_r_raw ? (s_ir_r_stable_ticks < 2 ? s_ir_r_stable_ticks + 1 : 2) : 0;
+    bool ir_l = (s_ir_l_stable_ticks >= 2);
+    bool ir_r = (s_ir_r_stable_ticks >= 2);
 
     if (ir_l || ir_r) {
         if (sitting_start_ms_ == 0) sitting_start_ms_ = now_ms;
@@ -645,8 +715,8 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         ir_r_hold_start_ = 0;
         if ((now_ms - ir_r_ts_) >= 100 && (now_ms - ir_r_ts_) <= 600) {
             // 右→左 隔空挥手追视
-            look_target_    = {-1.0f, 0.0f, true, now_ms};
-            ir_cooldown_ms_ = now_ms + 2400;
+            look_target_     = {-1.0f, 0.0f, true, now_ms};
+            ir_cooldown_ms_  = now_ms + 2400;
             ir_l_hold_start_ = 0;
             last_interact_ms_ = now_ms;
             TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1500, now_ms);
@@ -655,9 +725,9 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         ir_l_ts_ = now_ms;
         if (ir_l_hold_start_ == 0) ir_l_hold_start_ = now_ms;
         if ((now_ms - ir_l_hold_start_) >= 180) {
-            look_target_     = {-1.0f, 0.0f, true, now_ms};
-            ir_cooldown_ms_  = now_ms + 2400;
-            ir_l_hold_start_ = 0;
+            look_target_      = {-1.0f, 0.0f, true, now_ms};
+            ir_cooldown_ms_   = now_ms + 2400;
+            ir_l_hold_start_  = 0;
             last_interact_ms_ = now_ms;
             TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1600, now_ms);
             if (bridge_) bridge_->OnChatMessage("左边有动静");
@@ -666,8 +736,8 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         ir_l_hold_start_ = 0;
         if ((now_ms - ir_l_ts_) >= 100 && (now_ms - ir_l_ts_) <= 600) {
             // 左→右 隔空挥手追视
-            look_target_    = {+1.0f, 0.0f, true, now_ms};
-            ir_cooldown_ms_ = now_ms + 2400;
+            look_target_     = {+1.0f, 0.0f, true, now_ms};
+            ir_cooldown_ms_  = now_ms + 2400;
             ir_r_hold_start_ = 0;
             last_interact_ms_ = now_ms;
             TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1500, now_ms);
@@ -676,9 +746,9 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         ir_r_ts_ = now_ms;
         if (ir_r_hold_start_ == 0) ir_r_hold_start_ = now_ms;
         if ((now_ms - ir_r_hold_start_) >= 180) {
-            look_target_     = {+1.0f, 0.0f, true, now_ms};
-            ir_cooldown_ms_  = now_ms + 2400;
-            ir_r_hold_start_ = 0;
+            look_target_      = {+1.0f, 0.0f, true, now_ms};
+            ir_cooldown_ms_   = now_ms + 2400;
+            ir_r_hold_start_  = 0;
             last_interact_ms_ = now_ms;
             TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1600, now_ms);
             if (bridge_) bridge_->OnChatMessage("右边有动静");
