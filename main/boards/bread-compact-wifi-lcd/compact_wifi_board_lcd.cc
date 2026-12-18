@@ -974,6 +974,95 @@ private:
     Button boot_button_;
     LcdDisplay* display_;
 
+    static constexpr bool IsPinConflict(int a, int b) {
+        return (a != static_cast<int>(GPIO_NUM_NC)) &&
+               (b != static_cast<int>(GPIO_NUM_NC)) &&
+               (a == b);
+    }
+
+    static constexpr bool IsEsp32S3FlashPin(int pin) {
+        return (pin >= 26 && pin <= 32);
+    }
+
+    static constexpr bool IsPinInSystemBus(int pin) {
+        if (pin == static_cast<int>(GPIO_NUM_NC)) return false;
+        constexpr int kSysPins[] = {
+            static_cast<int>(DISPLAY_MOSI_PIN),
+            static_cast<int>(DISPLAY_CLK_PIN),
+            static_cast<int>(DISPLAY_CS_PIN),
+            static_cast<int>(DISPLAY_DC_PIN),
+            static_cast<int>(DISPLAY_RST_PIN),
+            static_cast<int>(DISPLAY_BACKLIGHT_PIN),
+            static_cast<int>(BOOT_BUTTON_GPIO),
+            static_cast<int>(BUILTIN_LED_GPIO),
+#ifdef AUDIO_I2S_METHOD_SIMPLEX
+            static_cast<int>(AUDIO_I2S_SPK_GPIO_BCLK),
+            static_cast<int>(AUDIO_I2S_SPK_GPIO_LRCK),
+            static_cast<int>(AUDIO_I2S_SPK_GPIO_DOUT),
+            static_cast<int>(AUDIO_I2S_MIC_GPIO_SCK),
+            static_cast<int>(AUDIO_I2S_MIC_GPIO_WS),
+            static_cast<int>(AUDIO_I2S_MIC_GPIO_DIN),
+#else
+            static_cast<int>(AUDIO_I2S_GPIO_BCLK),
+            static_cast<int>(AUDIO_I2S_GPIO_WS),
+            static_cast<int>(AUDIO_I2S_GPIO_DOUT),
+            static_cast<int>(AUDIO_I2S_GPIO_DIN),
+#endif
+        };
+        for (size_t i = 0; i < sizeof(kSysPins) / sizeof(kSysPins[0]); ++i) {
+            if (IsPinConflict(pin, kSysPins[i])) return true;
+        }
+        return false;
+    }
+
+    static constexpr bool HasI2cConflict(int i2c_pin) {
+        if (i2c_pin == static_cast<int>(GPIO_NUM_NC)) return false;
+        if (IsPinInSystemBus(i2c_pin)) return true;
+        constexpr int kBioPins[] = {
+            static_cast<int>(SERVO_HEAD_YAW_GPIO),
+            static_cast<int>(SERVO_HEAD_PITCH_GPIO),
+            static_cast<int>(SERVO_ARM_L_GPIO),
+            static_cast<int>(SERVO_ARM_R_GPIO),
+            static_cast<int>(SERVO_WHEEL_L_GPIO),
+            static_cast<int>(SERVO_WHEEL_R_GPIO),
+            static_cast<int>(BIO_TOUCH_TTP223_GPIO),
+            static_cast<int>(BIO_IR_LEFT_GPIO),
+            static_cast<int>(BIO_IR_RIGHT_GPIO),
+#ifdef BIO_BATTERY_ADC_GPIO
+            static_cast<int>(BIO_BATTERY_ADC_GPIO),
+#endif
+        };
+        for (size_t i = 0; i < sizeof(kBioPins) / sizeof(kBioPins[0]); ++i) {
+            if (IsPinConflict(i2c_pin, kBioPins[i])) return true;
+        }
+        return false;
+    }
+
+    static constexpr bool HasBioPinConflict() {
+        constexpr int kBioPins[] = {
+            static_cast<int>(SERVO_HEAD_YAW_GPIO),
+            static_cast<int>(SERVO_HEAD_PITCH_GPIO),
+            static_cast<int>(SERVO_ARM_L_GPIO),
+            static_cast<int>(SERVO_ARM_R_GPIO),
+            static_cast<int>(SERVO_WHEEL_L_GPIO),
+            static_cast<int>(SERVO_WHEEL_R_GPIO),
+            static_cast<int>(BIO_TOUCH_TTP223_GPIO),
+            static_cast<int>(BIO_IR_LEFT_GPIO),
+            static_cast<int>(BIO_IR_RIGHT_GPIO),
+#ifdef BIO_BATTERY_ADC_GPIO
+            static_cast<int>(BIO_BATTERY_ADC_GPIO),
+#endif
+        };
+        constexpr size_t n = sizeof(kBioPins) / sizeof(kBioPins[0]);
+        for (size_t i = 0; i < n; ++i) {
+            if (IsEsp32S3FlashPin(kBioPins[i]) || IsPinInSystemBus(kBioPins[i])) return true;
+            for (size_t j = i + 1; j < n; ++j) {
+                if (IsPinConflict(kBioPins[i], kBioPins[j])) return true;
+            }
+        }
+        return false;
+    }
+
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
@@ -1044,6 +1133,20 @@ private:
     }
 
     void InitializeBioRobotAndMcp() {
+        // 编译期全引脚冲突校验：杜绝 6 路舵机 / 3 路传感器 / BMI160 I2C 与屏幕、音频、按键、Flash 撞脚
+        static_assert(!HasBioPinConflict(),
+            "Pin conflict among 6 servos / touch / dual IR / ADC / system pins in config.h!");
+        static_assert(!IsPinConflict(static_cast<int>(BIO_EXT_I2C_SDA_GPIO),
+                                     static_cast<int>(BIO_EXT_I2C_SCL_GPIO)),
+            "BIO_EXT_I2C_SDA_GPIO and BIO_EXT_I2C_SCL_GPIO cannot be the same pin!");
+        static_assert(!HasI2cConflict(static_cast<int>(BIO_EXT_I2C_SDA_GPIO)),
+            "BIO_EXT_I2C_SDA_GPIO conflicts with servo/sensor/LCD/audio/button pin in config.h!");
+        static_assert(!HasI2cConflict(static_cast<int>(BIO_EXT_I2C_SCL_GPIO)),
+            "BIO_EXT_I2C_SCL_GPIO conflicts with servo/sensor/LCD/audio/button pin in config.h!");
+        static_assert(!IsEsp32S3FlashPin(static_cast<int>(BIO_EXT_I2C_SDA_GPIO)) &&
+                      !IsEsp32S3FlashPin(static_cast<int>(BIO_EXT_I2C_SCL_GPIO)),
+            "BIO_EXT_I2C pins cannot use ESP32-S3 SPI Flash pins (GPIO 26~32)!");
+
         bio_robot::RobotPinConfig pins;
         pins.servo_head_yaw   = SERVO_HEAD_YAW_GPIO;
         pins.servo_head_pitch = SERVO_HEAD_PITCH_GPIO;
@@ -1056,8 +1159,25 @@ private:
         pins.ir_right         = BIO_IR_RIGHT_GPIO;
 
         g_bio_robot.AttachBridge(&g_bio_bridge);
-        if (g_bmi160_imu.Init(BIO_EXT_I2C_SDA_GPIO, BIO_EXT_I2C_SCL_GPIO)) {
-            g_bio_robot.AttachImuProvider(&g_bmi160_imu);
+
+        // 运行期安全挂载 GY-BMI160（支持未焊接时自动降级，不阻塞启动）
+        const int sda = static_cast<int>(BIO_EXT_I2C_SDA_GPIO);
+        const int scl = static_cast<int>(BIO_EXT_I2C_SCL_GPIO);
+        if (sda != static_cast<int>(GPIO_NUM_NC) && scl != static_cast<int>(GPIO_NUM_NC)) {
+            if ((sda >= 33 && sda <= 37) || (scl >= 33 && scl <= 37)) {
+                ESP_LOGW(TAG, "GY-BMI160 uses GPIO 33~37 (reserved for Octal PSRAM on N16R8): SDA=%d SCL=%d", sda, scl);
+            }
+            if (sda == 19 || sda == 20 || scl == 19 || scl == 20) {
+                ESP_LOGW(TAG, "GY-BMI160 uses GPIO 19/20 (native USB D-/D+): SDA=%d SCL=%d", sda, scl);
+            }
+            if (g_bmi160_imu.Init(BIO_EXT_I2C_SDA_GPIO, BIO_EXT_I2C_SCL_GPIO)) {
+                g_bio_robot.AttachImuProvider(&g_bmi160_imu);
+                ESP_LOGI(TAG, "GY-BMI160 IMU online on SDA=GPIO%d, SCL=GPIO%d", sda, scl);
+            } else {
+                ESP_LOGW(TAG, "GY-BMI160 IMU not detected on SDA=GPIO%d, SCL=GPIO%d (shake/fall disabled)", sda, scl);
+            }
+        } else {
+            ESP_LOGI(TAG, "GY-BMI160 IMU disabled (I2C pins are GPIO_NUM_NC)");
         }
         // 后续接入 V2 4 线视觉模块时，仅需在此挂载：
         // g_bio_robot.AttachVisionProvider(&g_vision_provider);
