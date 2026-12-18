@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -11,21 +12,25 @@
 
 namespace bio_robot {
 
-// GY-BMI160 零依赖 I2C 驱动（适配 ESP-IDF 5.3+ / 6.1 原生 i2c_master）
+// GY-BMI160 零依赖 I2C 驱动（适配 ESP-IDF 5.3+ 原生 i2c_master）
+// 优化：失败自动释放总线句柄、复位 GPIO39 JTAG 复用、100kHz 抗干扰通信、软复位哑读锁 I2C
 class Bmi160ImuProvider : public IImuProvider {
 public:
     ~Bmi160ImuProvider() override {
-        if (dev_) {
-            i2c_master_bus_rm_device(dev_);
-            dev_ = nullptr;
-        }
-        if (bus_) {
-            i2c_del_master_bus(bus_);
-            bus_ = nullptr;
-        }
+        Cleanup();
     }
 
     bool Init(gpio_num_t sda_pin, gpio_num_t scl_pin, i2c_port_num_t port = I2C_NUM_0) {
+        Cleanup();
+        if (sda_pin == GPIO_NUM_NC || scl_pin == GPIO_NUM_NC || sda_pin == scl_pin) {
+            ESP_LOGI(kTag, "BMI160 disabled by pin config");
+            return false;
+        }
+
+        // 先复位引脚复用状态（如清除 GPIO 39 的 MTCK JTAG 默认功能）
+        gpio_reset_pin(sda_pin);
+        gpio_reset_pin(scl_pin);
+
         i2c_master_bus_config_t bus_cfg = {};
         bus_cfg.i2c_port = port;
         bus_cfg.sda_io_num = sda_pin;
@@ -36,6 +41,7 @@ public:
 
         if (i2c_new_master_bus(&bus_cfg, &bus_) != ESP_OK) {
             ESP_LOGW(kTag, "I2C bus init failed on SDA=%d SCL=%d", sda_pin, scl_pin);
+            Cleanup();
             return false;
         }
 
@@ -50,39 +56,57 @@ public:
         }
         if (found_addr == 0) {
             ESP_LOGW(kTag, "BMI160 not detected on I2C (0x68/0x69), IMU disabled");
+            Cleanup();
             return false;
         }
 
         i2c_device_config_t dev_cfg = {};
         dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
         dev_cfg.device_address = found_addr;
-        dev_cfg.scl_speed_hz = 400000;
+        // 100kHz 标准速率在杜邦线与多舵机/降压板强干扰环境下显著更稳
+        dev_cfg.scl_speed_hz = 100000;
         if (i2c_master_bus_add_device(bus_, &dev_cfg, &dev_) != ESP_OK) {
             ESP_LOGE(kTag, "BMI160 add device failed");
+            Cleanup();
             return false;
         }
 
         uint8_t chip_id = 0;
         if (!ReadRegs(0x00, &chip_id, 1) || chip_id != 0xD1) {
             ESP_LOGW(kTag, "Unexpected BMI160 CHIP_ID=0x%02X (expect 0xD1)", chip_id);
+            Cleanup();
             return false;
         }
 
-        // 软复位并依次切入加速度计(±4g, 100Hz)与陀螺仪(±500dps, 100Hz)正常模式
-        WriteReg(0x7E, 0xB6);  // Soft Reset
+        // 软复位后哑读 0x7F 锁定 I2C，并切入加速度计(±4g, 100Hz)与陀螺仪(±500dps, 100Hz)正常模式
+        if (!WriteReg(0x7E, 0xB6)) {  // Soft Reset
+            Cleanup();
+            return false;
+        }
         vTaskDelay(pdMS_TO_TICKS(50));
-        WriteReg(0x7E, 0x11);  // ACC Normal Mode
+
+        uint8_t dummy = 0;
+        ReadRegs(0x7F, &dummy, 1);
+
+        bool cfg_ok = true;
+        cfg_ok = cfg_ok && WriteReg(0x7E, 0x11);  // ACC Normal Mode
         vTaskDelay(pdMS_TO_TICKS(10));
-        WriteReg(0x7E, 0x15);  // GYR Normal Mode
+        cfg_ok = cfg_ok && WriteReg(0x7E, 0x15);  // GYR Normal Mode
         vTaskDelay(pdMS_TO_TICKS(80));
 
-        WriteReg(0x40, 0x28);  // ACC_CONF: 100Hz, normal filter
-        WriteReg(0x41, 0x05);  // ACC_RANGE: ±4g (8192 LSB/g)
-        WriteReg(0x42, 0x28);  // GYR_CONF: 100Hz, normal filter
-        WriteReg(0x43, 0x02);  // GYR_RANGE: ±500 dps (65.6 LSB/dps)
+        cfg_ok = cfg_ok && WriteReg(0x40, 0x28);  // ACC_CONF: 100Hz, normal filter
+        cfg_ok = cfg_ok && WriteReg(0x41, 0x05);  // ACC_RANGE: ±4g (8192 LSB/g)
+        cfg_ok = cfg_ok && WriteReg(0x42, 0x28);  // GYR_CONF: 100Hz, normal filter
+        cfg_ok = cfg_ok && WriteReg(0x43, 0x02);  // GYR_RANGE: ±500 dps (65.6 LSB/dps)
+        if (!cfg_ok) {
+            ESP_LOGE(kTag, "BMI160 register config failed");
+            Cleanup();
+            return false;
+        }
 
         ready_ = true;
-        ESP_LOGI(kTag, "BMI160 ready at I2C 0x%02X (SDA=%d, SCL=%d)", found_addr, sda_pin, scl_pin);
+        ESP_LOGI(kTag, "BMI160 ready at I2C 0x%02X (SDA=%d, SCL=%d, 100kHz)",
+                 found_addr, sda_pin, scl_pin);
         return true;
     }
 
@@ -123,7 +147,7 @@ public:
         const float acc_mag  = sqrtf(ax * ax + ay * ay + az * az);
         const float gyro_mag = sqrtf(gx * gx + gy * gy + gz * gz);
 
-        // 1. 侧翻倒地检测（机身倾斜超 ~65° 且持续 1.2 秒）
+        // 1. 侧翻倒地检测（需水平安装模块，倾斜超 ~65° 且持续 1.2 秒）
         if (fabsf(lp_az_) < 0.42f && acc_mag > 0.72f && acc_mag < 1.28f) {
             if (tip_start_ms_ == 0) tip_start_ms_ = now_ms;
             if ((now_ms - tip_start_ms_) >= 1200 && now_ms >= tip_cooldown_ms_) {
@@ -138,7 +162,7 @@ public:
             return ImuGesture::NONE;
         }
 
-        // 2. 剧烈摇晃晕眩检测（1.2 秒内累计 4 次高幅水平冲击或高速甩动）
+        // 2. 剧烈摇晃晕眩检测（1.2 秒内累计 4 次高幅冲击或高速甩动）
         const bool shake_peak = (fabsf(dyn_x) > 1.25f || fabsf(dyn_y) > 1.25f || gyro_mag > 280.0f);
         if (shake_peak && (now_ms - last_shake_peak_ms_) > 120) {
             if ((now_ms - shake_window_ms_) > 1200) {
@@ -179,6 +203,19 @@ public:
 
 private:
     static constexpr const char* kTag = "BMI160";
+
+    void Cleanup() {
+        ready_ = false;
+        lp_inited_ = false;
+        if (dev_) {
+            i2c_master_bus_rm_device(dev_);
+            dev_ = nullptr;
+        }
+        if (bus_) {
+            i2c_del_master_bus(bus_);
+            bus_ = nullptr;
+        }
+    }
 
     bool WriteReg(uint8_t reg, uint8_t val) {
         uint8_t buf[2] = {reg, val};
