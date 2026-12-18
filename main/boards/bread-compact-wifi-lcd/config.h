@@ -283,7 +283,7 @@
 #endif
 
 
-// ==================== V1 6 路舵机与 3 路传感器引脚 ====================
+// ==================== V1 6 路舵机与 3 路传感器引脚（与最终焊接图完全一致） ====================
 #define SERVO_HEAD_YAW_GPIO     GPIO_NUM_14   // 1号(180°): 头部左右摇头
 #define SERVO_HEAD_PITCH_GPIO   GPIO_NUM_12   // 2号(180°): 头部上下俯仰
 #define SERVO_ARM_L_GPIO        GPIO_NUM_10   // 3号(180°): 左手挥臂
@@ -291,14 +291,14 @@
 #define SERVO_WHEEL_L_GPIO      GPIO_NUM_1    // 5号(360°): 左侧履带
 #define SERVO_WHEEL_R_GPIO      GPIO_NUM_2    // 6号(360°): 右侧履带
 
-#define BIO_TOUCH_TTP223_GPIO   GPIO_NUM_8    // 头顶 TTP223 触摸（高电平触发，内部下拉）
-#define BIO_IR_LEFT_GPIO        GPIO_NUM_17   // 左侧红外感应（低电平触发，内部上拉）
-#define BIO_IR_RIGHT_GPIO       GPIO_NUM_18   // 右侧红外感应（低电平触发，内部上拉）
+#define BIO_TOUCH_TTP223_GPIO   GPIO_NUM_8    // 头顶 TTP223 触摸（高电平触发，内部下拉，建议3.3V供电）
+#define BIO_IR_LEFT_GPIO        GPIO_NUM_17   // 左侧红外感应（低电平触发，内部上拉，建议3.3V供电）
+#define BIO_IR_RIGHT_GPIO       GPIO_NUM_18   // 右侧红外感应（低电平触发，内部上拉，建议3.3V供电）
 
-// ==================== V1 可选扩展与 V2 4 线视觉预留引脚 ====================
+// ==================== V1 扩展 GY-BMI160 与 V2 4 线视觉预留引脚（已核对零冲突） ====================
 #define BIO_BATTERY_ADC_GPIO    GPIO_NUM_9    // 仅剩的 ADC1 引脚（留给 2S 电池分压采样）
-#define BIO_EXT_I2C_SDA_GPIO    GPIO_NUM_38   // 共享 I2C SDA（已改至空旷焊盘，接 V1 6轴IMU + V2 4线视觉）
-#define BIO_EXT_I2C_SCL_GPIO    GPIO_NUM_39   // 共享 I2C SCL（已改至空旷焊盘，接 V1 6轴IMU + V2 4线视觉）
+#define BIO_EXT_I2C_SDA_GPIO    GPIO_NUM_38   // 共享 I2C SDA（避开 Flash/PSRAM/USB，接 GY-BMI160 SDA）
+#define BIO_EXT_I2C_SCL_GPIO    GPIO_NUM_39   // 共享 I2C SCL（避开 Flash/PSRAM/USB，接 GY-BMI160 SCL）
 
 #define LAMP_GPIO               GPIO_NUM_NC   // 保持禁用，避免占用 GPIO 18 右侧红外
 
