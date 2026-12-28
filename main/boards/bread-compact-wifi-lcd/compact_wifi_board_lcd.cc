@@ -11,7 +11,6 @@
 #include <esp_lcd_panel_ops.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <freertos/queue.h>
 #include <lvgl.h>
 #include <atomic>
 #include <cmath>
@@ -34,446 +33,14 @@
 #define TAG "CompactWifiBoardLCD"
 
 // 实拍已验证颜色正常，保持 0 即可
-#define MATRIX_SWAP_RGB565             0
+#define MATRIX_SWAP_RGB565     0
 // 200x150 画布垂直偏移（像素）：-4 表示顶部留 41px 给状态栏，底部留 49px 给字幕
-#define MATRIX_OFFSET_Y                -4
+#define MATRIX_OFFSET_Y        -4
 // 画布圆角半径（像素）
-#define MATRIX_CORNER_RADIUS           12
+#define MATRIX_CORNER_RADIUS   12
 
 // 1 = 开机联网后自动保持常驻聆听不休眠；0 = 恢复默认待机（可通过语音随时切换）
-#define KEEP_ALWAYS_LISTENING          1
-
-// 1 = 由本文件接管 6 路舵机的错峰初始化与 MCP 动作，并向 bio_robot 传 GPIO_NUM_NC 避免撞脚
-//     (前提：bio_robot_core.cc 的 Init() 遇到 servo_* 为 GPIO_NUM_NC 时需跳过 ledc_channel_config)
-// 0 = 退回由 bio_robot_core.cc 原样控制舵机
-#define COMPACT_BOARD_TAKEOVER_SERVOS  1
-
-// ==================== 6 路舵机防掉电错峰驱动与动作引擎 ====================
-namespace staggered_servo {
-
-constexpr const char*      kTag           = "StaggeredServo";
-// 独立使用 LEDC_TIMER_1 与 CHANNEL_1~6，避开屏幕背光常用的 TIMER_0 / CHANNEL_0
-constexpr ledc_mode_t      kSpeedMode     = LEDC_LOW_SPEED_MODE;
-constexpr ledc_timer_t     kTimer         = LEDC_TIMER_1;
-constexpr ledc_timer_bit_t kDutyRes       = LEDC_TIMER_13_BIT;  // 8192 级精度
-constexpr uint32_t         kFreqHz        = 50;                 // 50Hz (20ms 周期)
-constexpr uint32_t         kMaxDuty       = (1U << 13);         // 8192
-
-// 左右履带通常呈镜像安装：如果喊“前进”时某侧倒转，把对应项取反即可
-constexpr bool kLeftTrackInvert           = false;
-constexpr bool kRightTrackInvert          = true;
-
-// 履带默认速度（45~65 兼顾扭力与防压降）
-constexpr int kTrackCruiseSpeed           = 55;
-constexpr int kTrackTurnSpeed             = 50;
-
-enum ServoIndex : int {
-    kHeadLr = 0,     // 1号：头部左右摇头 (180°, 35~145)
-    kHeadUd,         // 2号：头部上下点头 (180°, 70~110)
-    kLeftHand,       // 3号：左手挥臂     (180°, 20~160)
-    kRightHand,      // 4号：右手挥臂     (180°, 20~160)
-    kLeftGear,       // 5号：左侧履带     (360° 连续旋转)
-    kRightGear,      // 6号：右侧履带     (360° 连续旋转)
-    kServoCount
-};
-
-struct ServoConfig {
-    gpio_num_t     gpio;
-    ledc_channel_t channel;
-    bool           is_360;
-    int            min_angle;
-    int            max_angle;
-    int            init_angle;
-};
-
-constexpr ServoConfig kConfigs[kServoCount] = {
-    {static_cast<gpio_num_t>(SERVO_HEAD_YAW_GPIO),   LEDC_CHANNEL_1, false, 35, 145, 90},
-    {static_cast<gpio_num_t>(SERVO_HEAD_PITCH_GPIO), LEDC_CHANNEL_2, false, 70, 110, 90},
-    {static_cast<gpio_num_t>(SERVO_ARM_L_GPIO),      LEDC_CHANNEL_3, false, 20, 160, 90},
-    {static_cast<gpio_num_t>(SERVO_ARM_R_GPIO),      LEDC_CHANNEL_4, false, 20, 160, 90},
-    {static_cast<gpio_num_t>(SERVO_WHEEL_L_GPIO),    LEDC_CHANNEL_5, true,   0, 180, 90},
-    {static_cast<gpio_num_t>(SERVO_WHEEL_R_GPIO),    LEDC_CHANNEL_6, true,   0, 180, 90},
-};
-
-enum class CmdKind : uint8_t {
-    kAction = 0,
-    kSetAngles,
-    kMoveChassis,
-};
-
-struct ServoCommand {
-    CmdKind kind;
-    int     arg0;  // action_type / head_lr / direction
-    int     arg1;  // head_ud / duration_ms
-    int     arg2;  // left_hand
-    int     arg3;  // right_hand
-};
-
-int               g_current_angles[kServoCount] = {90, 90, 90, 90, 90, 90};
-bool              g_attached[kServoCount]       = {false, false, false, false, false, false};
-std::atomic<bool> g_ready{false};
-std::atomic<bool> g_cancel{false};
-QueueHandle_t     g_queue                       = nullptr;
-
-inline int ClampInt(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-inline uint32_t AngleToDuty(int angle) {
-    angle = ClampInt(angle, 0, 180);
-    float pulse_us = 500.0f + (static_cast<float>(angle) / 180.0f) * 2000.0f;
-    return static_cast<uint32_t>((pulse_us / 20000.0f) * kMaxDuty);
-}
-
-void ReleaseServo(int idx) {
-    if (idx < 0 || idx >= kServoCount || !g_attached[idx]) return;
-    ledc_set_duty(kSpeedMode, kConfigs[idx].channel, 0);
-    ledc_update_duty(kSpeedMode, kConfigs[idx].channel);
-}
-
-void ReleaseAllServos() {
-    for (int i = 0; i < kServoCount; ++i) {
-        ReleaseServo(i);
-    }
-}
-
-bool DelayInterruptible(int total_ms) {
-    constexpr int kSliceMs = 20;
-    int elapsed = 0;
-    while (elapsed < total_ms) {
-        if (g_cancel.load()) return false;
-        int wait_ms = (total_ms - elapsed > kSliceMs) ? kSliceMs : (total_ms - elapsed);
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
-        elapsed += wait_ms;
-    }
-    return !g_cancel.load();
-}
-
-void MoveServo180Smooth(int idx, int target_angle, int step_deg = 4, int step_delay_ms = 18,
-                        bool auto_release = true) {
-    if (!g_ready.load() || idx < 0 || idx >= kServoCount || !g_attached[idx] || kConfigs[idx].is_360) {
-        return;
-    }
-    const auto& cfg = kConfigs[idx];
-    target_angle = ClampInt(target_angle, cfg.min_angle, cfg.max_angle);
-    if (step_deg < 1) step_deg = 1;
-
-    int cur = g_current_angles[idx];
-    if (cur == target_angle) {
-        ledc_set_duty(kSpeedMode, cfg.channel, AngleToDuty(target_angle));
-        ledc_update_duty(kSpeedMode, cfg.channel);
-        DelayInterruptible(80);
-    } else {
-        int dir = (target_angle > cur) ? 1 : -1;
-        while (cur != target_angle) {
-            if (g_cancel.load()) break;
-            cur += dir * step_deg;
-            if ((dir > 0 && cur > target_angle) || (dir < 0 && cur < target_angle)) {
-                cur = target_angle;
-            }
-            ledc_set_duty(kSpeedMode, cfg.channel, AngleToDuty(cur));
-            ledc_update_duty(kSpeedMode, cfg.channel);
-            g_current_angles[idx] = cur;
-            vTaskDelay(pdMS_TO_TICKS(step_delay_ms));
-        }
-        DelayInterruptible(60);
-    }
-
-    if (auto_release) {
-        ReleaseServo(idx);
-    }
-}
-
-void SetTrack360(int idx, int speed_percent) {
-    if (!g_ready.load() || idx < 0 || idx >= kServoCount || !g_attached[idx] || !kConfigs[idx].is_360) {
-        return;
-    }
-    if (speed_percent == 0) {
-        ReleaseServo(idx);
-        return;
-    }
-    speed_percent = ClampInt(speed_percent, -100, 100);
-    int mapped_angle = 90 + (speed_percent * 90) / 100;
-    ledc_set_duty(kSpeedMode, kConfigs[idx].channel, AngleToDuty(mapped_angle));
-    ledc_update_duty(kSpeedMode, kConfigs[idx].channel);
-}
-
-void DriveTracksSoft(int left_speed, int right_speed, int duration_ms) {
-    if (!g_ready.load()) return;
-
-    if (left_speed == 0 && right_speed == 0) {
-        SetTrack360(kLeftGear, 0);
-        SetTrack360(kRightGear, 0);
-        return;
-    }
-
-    // 履带启动前先让上半身 4 路舵机卸力，把电流留给双履带
-    for (int i = 0; i < 4; ++i) {
-        ReleaseServo(i);
-    }
-    vTaskDelay(pdMS_TO_TICKS(20));
-
-    int l_target = kLeftTrackInvert  ? -left_speed  : left_speed;
-    int r_target = kRightTrackInvert ? -right_speed : right_speed;
-
-    // 三段软启动（40% -> 70% -> 100%），左右轮错开 35ms
-    constexpr float kRampStages[3] = {0.40f, 0.70f, 1.00f};
-    for (float ratio : kRampStages) {
-        if (g_cancel.load()) break;
-        SetTrack360(kLeftGear, static_cast<int>(l_target * ratio));
-        if (!DelayInterruptible(35)) break;
-        SetTrack360(kRightGear, static_cast<int>(r_target * ratio));
-        if (!DelayInterruptible(45)) break;
-    }
-
-    if (!g_cancel.load() && duration_ms > 0) {
-        DelayInterruptible(duration_ms);
-    }
-
-    // 软减速后停脉冲
-    SetTrack360(kLeftGear, l_target / 3);
-    vTaskDelay(pdMS_TO_TICKS(25));
-    SetTrack360(kRightGear, r_target / 3);
-    vTaskDelay(pdMS_TO_TICKS(45));
-    SetTrack360(kLeftGear, 0);
-    SetTrack360(kRightGear, 0);
-}
-
-void ActionCenterAll() {
-    SetTrack360(kLeftGear, 0);
-    SetTrack360(kRightGear, 0);
-    for (int i = 0; i < 4; ++i) {
-        if (g_cancel.load()) break;
-        MoveServo180Smooth(i, kConfigs[i].init_angle, 4, 18, true);
-        DelayInterruptible(80);
-    }
-}
-
-void ActionNod() {
-    for (int i = 0; i < 2; ++i) {
-        if (g_cancel.load()) break;
-        MoveServo180Smooth(kHeadUd, 108, 4, 16, false);
-        if (!DelayInterruptible(60)) break;
-        MoveServo180Smooth(kHeadUd, 74, 4, 16, false);
-        if (!DelayInterruptible(60)) break;
-    }
-    MoveServo180Smooth(kHeadUd, 90, 4, 18, true);
-}
-
-void ActionShake() {
-    for (int i = 0; i < 2; ++i) {
-        if (g_cancel.load()) break;
-        MoveServo180Smooth(kHeadLr, 55, 5, 16, false);
-        if (!DelayInterruptible(60)) break;
-        MoveServo180Smooth(kHeadLr, 125, 5, 16, false);
-        if (!DelayInterruptible(60)) break;
-    }
-    MoveServo180Smooth(kHeadLr, 90, 5, 18, true);
-}
-
-void ActionWaveSingle(int hand_idx) {
-    int high_angle = (hand_idx == kLeftHand) ? 145 : 35;
-    int mid_angle  = (hand_idx == kLeftHand) ? 115 : 65;
-
-    for (int i = 0; i < 2; ++i) {
-        if (g_cancel.load()) break;
-        MoveServo180Smooth(hand_idx, high_angle, 5, 16, false);
-        if (!DelayInterruptible(80)) break;
-        MoveServo180Smooth(hand_idx, mid_angle, 5, 16, false);
-        if (!DelayInterruptible(60)) break;
-    }
-    MoveServo180Smooth(hand_idx, 90, 5, 18, true);
-}
-
-void ActionWaveBothStaggered() {
-    for (int i = 0; i < 2; ++i) {
-        if (g_cancel.load()) break;
-        MoveServo180Smooth(kLeftHand, 145, 5, 15, true);
-        if (!DelayInterruptible(40)) break;
-        MoveServo180Smooth(kRightHand, 35, 5, 15, true);
-        if (!DelayInterruptible(40)) break;
-        MoveServo180Smooth(kLeftHand, 105, 5, 15, true);
-        if (!DelayInterruptible(40)) break;
-        MoveServo180Smooth(kRightHand, 75, 5, 15, true);
-        if (!DelayInterruptible(40)) break;
-    }
-    MoveServo180Smooth(kLeftHand, 90, 5, 18, true);
-    DelayInterruptible(40);
-    MoveServo180Smooth(kRightHand, 90, 5, 18, true);
-}
-
-void ExecuteMoveChassis(int direction, int duration_ms) {
-    duration_ms = ClampInt(duration_ms, 300, 4000);
-    switch (direction) {
-        case 0:
-            SetTrack360(kLeftGear, 0);
-            SetTrack360(kRightGear, 0);
-            break;
-        case 1:
-            DriveTracksSoft(kTrackCruiseSpeed, kTrackCruiseSpeed, duration_ms);
-            break;
-        case 2:
-            DriveTracksSoft(-kTrackCruiseSpeed, -kTrackCruiseSpeed, duration_ms);
-            break;
-        case 3:
-            DriveTracksSoft(-kTrackTurnSpeed, kTrackTurnSpeed, duration_ms);
-            break;
-        case 4:
-            DriveTracksSoft(kTrackTurnSpeed, -kTrackTurnSpeed, duration_ms);
-            break;
-        default:
-            ESP_LOGW(kTag, "Unknown chassis direction: %d", direction);
-            break;
-    }
-}
-
-void ExecuteAction(int action_type) {
-    // 严格对应 self.servo.do_action 描述：
-    // 0=全部立正并立即停车, 1=点头, 2=摇头, 3=举左手, 4=举右手,
-    // 5=双手欢呼, 6=前进(1.2秒), 7=后退(1.2秒), 8=原地左转(0.6秒), 9=原地右转(0.6秒)
-    switch (action_type) {
-        case 0:  ActionCenterAll();                                             break;
-        case 1:  ActionNod();                                                   break;
-        case 2:  ActionShake();                                                 break;
-        case 3:  ActionWaveSingle(kLeftHand);                                   break;
-        case 4:  ActionWaveSingle(kRightHand);                                  break;
-        case 5:  ActionWaveBothStaggered();                                     break;
-        case 6:  DriveTracksSoft(kTrackCruiseSpeed, kTrackCruiseSpeed, 1200);   break;
-        case 7:  DriveTracksSoft(-kTrackCruiseSpeed, -kTrackCruiseSpeed, 1200); break;
-        case 8:  DriveTracksSoft(-kTrackTurnSpeed, kTrackTurnSpeed, 600);       break;
-        case 9:  DriveTracksSoft(kTrackTurnSpeed, -kTrackTurnSpeed, 600);       break;
-        default: ESP_LOGW(kTag, "Unknown action_type: %d", action_type);        break;
-    }
-}
-
-void ExecuteCommand(const ServoCommand& cmd) {
-    if (!g_ready.load()) return;
-
-    switch (cmd.kind) {
-        case CmdKind::kAction:
-            ExecuteAction(cmd.arg0);
-            break;
-        case CmdKind::kSetAngles: {
-            // 4 路 180° 舵机逐台错峰转动，每台到位后卸力，避开电流叠加
-            const int targets[4] = {cmd.arg0, cmd.arg1, cmd.arg2, cmd.arg3};
-            for (int i = 0; i < 4; ++i) {
-                if (g_cancel.load()) break;
-                MoveServo180Smooth(i, targets[i], 4, 18, true);
-                DelayInterruptible(40);
-            }
-            break;
-        }
-        case CmdKind::kMoveChassis:
-            ExecuteMoveChassis(cmd.arg0, cmd.arg1);
-            break;
-    }
-
-    ReleaseAllServos();
-}
-
-void InitStaggered() {
-    ledc_timer_config_t timer_conf = {};
-    timer_conf.speed_mode      = kSpeedMode;
-    timer_conf.duty_resolution = kDutyRes;
-    timer_conf.timer_num       = kTimer;
-    timer_conf.freq_hz         = kFreqHz;
-    timer_conf.clk_cfg         = LEDC_AUTO_CLK;
-    esp_err_t err = ledc_timer_config(&timer_conf);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "ledc_timer_config failed: %s", esp_err_to_name(err));
-        return;
-    }
-
-    // 延时 600ms，错开 ESP32-S3 / 屏幕 / Wi-Fi 启动峰值电流
-    vTaskDelay(pdMS_TO_TICKS(600));
-
-    for (int i = 0; i < kServoCount; ++i) {
-        const auto& cfg = kConfigs[i];
-        if (cfg.gpio == GPIO_NUM_NC) continue;
-
-        gpio_reset_pin(cfg.gpio);
-
-        ledc_channel_config_t ch_conf = {};
-        ch_conf.gpio_num   = cfg.gpio;
-        ch_conf.speed_mode = kSpeedMode;
-        ch_conf.channel    = cfg.channel;
-        ch_conf.intr_type  = LEDC_INTR_DISABLE;
-        ch_conf.timer_sel  = kTimer;
-        ch_conf.duty       = cfg.is_360 ? 0 : AngleToDuty(cfg.init_angle);
-        ch_conf.hpoint     = 0;
-
-        err = ledc_channel_config(&ch_conf);
-        if (err != ESP_OK) {
-            ESP_LOGE(kTag, "servo %d (GPIO %d) ledc_channel_config failed: %s",
-                     i, static_cast<int>(cfg.gpio), esp_err_to_name(err));
-            continue;
-        }
-        g_attached[i] = true;
-
-        if (!cfg.is_360) {
-            g_current_angles[i] = cfg.init_angle;
-            // 等单台归中完毕电流回落，再卸力启动下一台
-            vTaskDelay(pdMS_TO_TICKS(280));
-            ReleaseServo(i);
-            vTaskDelay(pdMS_TO_TICKS(40));
-        } else {
-            // 360° 履带保持 0 占空比，零浪涌初始化
-            vTaskDelay(pdMS_TO_TICKS(30));
-        }
-    }
-
-    g_ready.store(true);
-    ESP_LOGI(kTag, "6 路舵机错峰初始化与归中完成");
-}
-
-void WorkerTask(void*) {
-    InitStaggered();
-
-    ServoCommand cmd;
-    while (true) {
-        if (xQueueReceive(g_queue, &cmd, portMAX_DELAY) == pdTRUE) {
-            g_cancel.store(false);
-            if (uxQueueMessagesWaiting(g_queue) > 0) {
-                continue;  // 已有更新指令覆盖，跳过过期指令
-            }
-            ExecuteCommand(cmd);
-        }
-    }
-}
-
-void StartServoSystemTask() {
-    if (g_queue == nullptr) {
-        g_queue = xQueueCreate(4, sizeof(ServoCommand));
-    }
-    xTaskCreate(WorkerTask, "servo_action_worker", 4096, nullptr, 4, nullptr);
-}
-
-inline bool IsReady() {
-    return g_ready.load();
-}
-
-bool EnqueueCommand(const ServoCommand& cmd) {
-    if (g_queue == nullptr || !g_ready.load()) return false;
-    g_cancel.store(true);
-    xQueueReset(g_queue);
-    return xQueueSend(g_queue, &cmd, 0) == pdTRUE;
-}
-
-bool EnqueueAction(int action_type) {
-    if (action_type < 0 || action_type > 9) return false;
-    return EnqueueCommand(ServoCommand{CmdKind::kAction, action_type, 0, 0, 0});
-}
-
-bool EnqueueSetAngles(int head_lr, int head_ud, int left_hand, int right_hand) {
-    return EnqueueCommand(ServoCommand{CmdKind::kSetAngles, head_lr, head_ud, left_hand, right_hand});
-}
-
-bool EnqueueMoveChassis(int direction, int duration_ms) {
-    if (direction < 0 || direction > 4) return false;
-    return EnqueueCommand(ServoCommand{CmdKind::kMoveChassis, direction, duration_ms, 0, 0});
-}
-
-}  // namespace staggered_servo
+#define KEEP_ALWAYS_LISTENING  1
 
 // ==================== 100% 原创 200x150 (40x30灯珠) 宽屏发光点阵表情引擎 ====================
 namespace matrix_face {
@@ -1087,7 +654,7 @@ public:
         bio_controller_ = bio;
     }
 
-    // 拦截云端情绪回调 -> 更新点阵表情 + 通知 V1 状态机联动
+    // 拦截云端情绪回调 -> 更新点阵表情 + 通知 V1 状态机联动 6 舵机
     bool SetEmotion(const char* emotion) override {
         bool ok = SpiLcdDisplay::SetEmotion(emotion);
         if (!emotion) return ok;
@@ -1581,22 +1148,12 @@ private:
             "BIO_EXT_I2C pins cannot use ESP32-S3 SPI Flash pins (GPIO 26~32)!");
 
         bio_robot::RobotPinConfig pins;
-#if COMPACT_BOARD_TAKEOVER_SERVOS
-        // 舵机交由本文件 staggered_servo 错峰驱动，向 bio_robot 传 GPIO_NUM_NC 避免重复占脚
-        pins.servo_head_yaw   = GPIO_NUM_NC;
-        pins.servo_head_pitch = GPIO_NUM_NC;
-        pins.servo_arm_l      = GPIO_NUM_NC;
-        pins.servo_arm_r      = GPIO_NUM_NC;
-        pins.servo_wheel_l    = GPIO_NUM_NC;
-        pins.servo_wheel_r    = GPIO_NUM_NC;
-#else
         pins.servo_head_yaw   = SERVO_HEAD_YAW_GPIO;
         pins.servo_head_pitch = SERVO_HEAD_PITCH_GPIO;
         pins.servo_arm_l      = SERVO_ARM_L_GPIO;
         pins.servo_arm_r      = SERVO_ARM_R_GPIO;
         pins.servo_wheel_l    = SERVO_WHEEL_L_GPIO;
         pins.servo_wheel_r    = SERVO_WHEEL_R_GPIO;
-#endif
         pins.touch_ttp223     = BIO_TOUCH_TTP223_GPIO;
         pins.ir_left          = BIO_IR_LEFT_GPIO;
         pins.ir_right         = BIO_IR_RIGHT_GPIO;
@@ -1632,10 +1189,6 @@ private:
             g_bio_robot.StartTask(0, 3);
         }
 
-#if COMPACT_BOARD_TAKEOVER_SERVOS
-        staggered_servo::StartServoSystemTask();
-#endif
-
         auto& mcp = McpServer::GetInstance();
 
         mcp.AddTool("self.servo.set_angles",
@@ -1649,23 +1202,12 @@ private:
                 Property("right_hand", kPropertyTypeInteger, 90, 20, 160)
             }),
             [](const PropertyList& properties) -> ReturnValue {
-#if COMPACT_BOARD_TAKEOVER_SERVOS
-                if (!staggered_servo::IsReady()) {
-                    return false;
-                }
-                return staggered_servo::EnqueueSetAngles(
-                    properties["head_lr"].value<int>(),
-                    properties["head_ud"].value<int>(),
-                    properties["left_hand"].value<int>(),
-                    properties["right_hand"].value<int>());
-#else
                 g_bio_robot.McpSetAngles(
                     properties["head_lr"].value<int>(),
                     properties["head_ud"].value<int>(),
                     properties["left_hand"].value<int>(),
                     properties["right_hand"].value<int>());
                 return true;
-#endif
             });
 
         mcp.AddTool("self.chassis.move",
@@ -1677,19 +1219,10 @@ private:
                 Property("duration_ms", kPropertyTypeInteger, 1200, 300, 4000)
             }),
             [](const PropertyList& properties) -> ReturnValue {
-#if COMPACT_BOARD_TAKEOVER_SERVOS
-                if (!staggered_servo::IsReady()) {
-                    return false;
-                }
-                return staggered_servo::EnqueueMoveChassis(
-                    properties["direction"].value<int>(),
-                    properties["duration_ms"].value<int>());
-#else
                 g_bio_robot.McpMoveChassis(
                     properties["direction"].value<int>(),
                     properties["duration_ms"].value<int>());
                 return true;
-#endif
             });
 
         mcp.AddTool("self.servo.do_action",
@@ -1700,15 +1233,8 @@ private:
                 Property("action_type", kPropertyTypeInteger, 0, 9)
             }),
             [](const PropertyList& properties) -> ReturnValue {
-#if COMPACT_BOARD_TAKEOVER_SERVOS
-                if (!staggered_servo::IsReady()) {
-                    return false;
-                }
-                return staggered_servo::EnqueueAction(properties["action_type"].value<int>());
-#else
                 g_bio_robot.McpDoAction(properties["action_type"].value<int>());
                 return true;
-#endif
             });
 
         mcp.AddTool("self.face.set_mode",
