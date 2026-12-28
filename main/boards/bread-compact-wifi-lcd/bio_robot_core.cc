@@ -31,6 +31,7 @@ static int     s_servo_seq_counter       = 0;
 static int     s_active_upper_idx        = -1;     // 当前唯一通电中的上半身舵机(0~3)，-1=空闲
 static int64_t s_upper_next_allowed_ms   = 0;      // 上一台卸力后的冷却时间窗
 static bool    s_upper_any_busy          = false;  // 供动作宏判断是否已全部完成并卸力
+static int8_t  s_single_joint_mask       = -1;     // -1=正常模式；0~3=动作宏单关节放行掩码
 
 struct MacroStep {
     int8_t   idx;       // 0=头左右, 1=头上下, 2=左手, 3=右手
@@ -82,6 +83,7 @@ static void ResetMotionPowerState() {
     s_active_upper_idx      = -1;
     s_upper_next_allowed_ms = 0;
     s_upper_any_busy        = false;
+    s_single_joint_mask     = -1;
 }
 
 static void ClearMacro() {
@@ -214,6 +216,7 @@ void MotionEngine::DetachChannel(ledc_channel_t ch) {
 }
 
 void MotionEngine::SetTarget(int idx, float deg, uint32_t duration_ms, uint32_t stagger_ms, int64_t now_ms) {
+    if (s_single_joint_mask >= 0 && idx != s_single_joint_mask) return;
     if (idx < 0 || idx >= 4 || !s_servo_pin_valid[idx]) return;
     auto& p = pos_[idx];
     float clamped = ClampF(deg, p.min_deg, p.max_deg);
@@ -244,13 +247,13 @@ void MotionEngine::SetTarget(int idx, float deg, uint32_t duration_ms, uint32_t 
 
 void MotionEngine::MoveHead(float yaw_deg, float pitch_deg, uint32_t duration_ms, int64_t now_ms) {
     // Tick() 内单槽仲裁会强制同一时刻仅 1 台通电；stagger_ms 用于保证先后顺序
-    SetTarget(0, yaw_deg,   duration_ms,  0, now_ms);
-    SetTarget(1, pitch_deg, duration_ms, 10, now_ms);
+    SetTarget(0, yaw_deg,   duration_ms, 0, now_ms);
+    SetTarget(1, pitch_deg, duration_ms, (s_single_joint_mask == 1) ? 0 : 10, now_ms);
 }
 
 void MotionEngine::MoveArms(float left_deg, float right_deg, uint32_t duration_ms, int64_t now_ms) {
-    SetTarget(2, left_deg,  duration_ms, 20, now_ms);
-    SetTarget(3, right_deg, duration_ms, 30, now_ms);
+    SetTarget(2, left_deg,  duration_ms, (s_single_joint_mask == 2) ? 0 : 20, now_ms);
+    SetTarget(3, right_deg, duration_ms, (s_single_joint_mask == 3) ? 0 : 30, now_ms);
 }
 
 void MotionEngine::MoveAllUpper(float yaw, float pitch, float arm_l, float arm_r,
@@ -1118,7 +1121,7 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
 }
 
 void BioRobotController::UpdateBehaviorPlayback(int64_t now_ms) {
-    // 非阻塞推进 MCP 分步动作宏（每一步都等上一台舵机卸力冷却后再启动）
+    // 非阻塞推进 MCP 分步动作宏（每一步都等上一台舵机卸力冷却后再通过公有接口启动）
     if (s_macro_active) {
         if (s_macro_waiting_move) {
             if (!s_upper_any_busy && now_ms >= s_upper_next_allowed_ms) {
@@ -1129,7 +1132,17 @@ void BioRobotController::UpdateBehaviorPlayback(int64_t now_ms) {
         } else if (now_ms >= s_macro_next_ms) {
             if (s_macro_step_idx < s_macro_step_count) {
                 const auto& st = s_macro_steps[s_macro_step_idx];
-                motion_.SetTarget(st.idx, st.deg, st.dur_ms, 0, now_ms);
+                s_single_joint_mask = st.idx;
+                if (st.idx == 0) {
+                    motion_.MoveHead(st.deg, 90.0f, st.dur_ms, now_ms);
+                } else if (st.idx == 1) {
+                    motion_.MoveHead(90.0f, st.deg, st.dur_ms, now_ms);
+                } else if (st.idx == 2) {
+                    motion_.MoveArms(st.deg, 90.0f, st.dur_ms, now_ms);
+                } else if (st.idx == 3) {
+                    motion_.MoveArms(90.0f, st.deg, st.dur_ms, now_ms);
+                }
+                s_single_joint_mask = -1;
                 s_macro_waiting_move = true;
             } else {
                 ClearMacro();
