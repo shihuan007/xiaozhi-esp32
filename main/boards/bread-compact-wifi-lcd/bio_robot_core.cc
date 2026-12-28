@@ -22,6 +22,31 @@ static int64_t s_touch_cooldown_until_ms = 0;
 static int     s_ir_l_stable_ticks       = 0;
 static int     s_ir_r_stable_ticks       = 0;
 
+// 单机串行防掉电仲裁与 MCP 非阻塞动作宏状态（不改动 bio_robot_core.hpp 类结构）
+static bool    s_servo_pin_valid[6]      = {false, false, false, false, false, false};
+static bool    s_servo_started[4]        = {false, false, false, false};
+static int64_t s_servo_release_at_ms[4]  = {0, 0, 0, 0};
+static int     s_servo_req_order[4]      = {0, 0, 0, 0};
+static int     s_servo_seq_counter       = 0;
+static int     s_active_upper_idx        = -1;     // 当前唯一通电中的上半身舵机(0~3)，-1=空闲
+static int64_t s_upper_next_allowed_ms   = 0;      // 上一台卸力后的冷却时间窗
+static bool    s_upper_any_busy          = false;  // 供动作宏判断是否已全部完成并卸力
+
+struct MacroStep {
+    int8_t   idx;       // 0=头左右, 1=头上下, 2=左手, 3=右手
+    float    deg;
+    uint16_t dur_ms;
+    uint16_t pause_ms;
+};
+
+static constexpr int kMaxMacroSteps = 12;
+static MacroStep s_macro_steps[kMaxMacroSteps] = {};
+static int       s_macro_step_count   = 0;
+static int       s_macro_step_idx     = 0;
+static bool      s_macro_active       = false;
+static bool      s_macro_waiting_move = false;
+static int64_t   s_macro_next_ms      = 0;
+
 static inline float ClampF(float v, float lo, float hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
@@ -35,20 +60,67 @@ static inline int64_t NowMs() {
     return esp_timer_get_time() / 1000LL;
 }
 
+static bool IsChannelValid(ledc_channel_t ch) {
+    switch (ch) {
+        case LEDC_CHANNEL_1: return s_servo_pin_valid[0];
+        case LEDC_CHANNEL_2: return s_servo_pin_valid[1];
+        case LEDC_CHANNEL_3: return s_servo_pin_valid[2];
+        case LEDC_CHANNEL_4: return s_servo_pin_valid[3];
+        case LEDC_CHANNEL_5: return s_servo_pin_valid[4];
+        case LEDC_CHANNEL_6: return s_servo_pin_valid[5];
+        default:             return false;
+    }
+}
+
+static void ResetMotionPowerState() {
+    for (int i = 0; i < 4; ++i) {
+        s_servo_started[i]       = false;
+        s_servo_release_at_ms[i] = 0;
+        s_servo_req_order[i]     = 0;
+    }
+    s_servo_seq_counter     = 0;
+    s_active_upper_idx      = -1;
+    s_upper_next_allowed_ms = 0;
+    s_upper_any_busy        = false;
+}
+
+static void ClearMacro() {
+    s_macro_active       = false;
+    s_macro_step_count   = 0;
+    s_macro_step_idx     = 0;
+    s_macro_waiting_move = false;
+    s_macro_next_ms      = 0;
+}
+
+static void BeginMacro(const MacroStep* steps, int count, int64_t now_ms) {
+    if (!steps || count <= 0) {
+        ClearMacro();
+        return;
+    }
+    if (count > kMaxMacroSteps) count = kMaxMacroSteps;
+    for (int i = 0; i < count; ++i) {
+        s_macro_steps[i] = steps[i];
+    }
+    s_macro_step_count   = count;
+    s_macro_step_idx     = 0;
+    s_macro_waiting_move = false;
+    s_macro_next_ms      = now_ms;
+    s_macro_active       = true;
+}
+
 // ============================================================================
 // MotionEngine 实现（严格使用 LEDC_TIMER_1 与 CH1~CH6，避开背光 CH0）
 // ============================================================================
 bool MotionEngine::Init(const RobotPinConfig& pins) {
-    ledc_timer_config_t timer_cfg = {};
-    timer_cfg.speed_mode      = LEDC_LOW_SPEED_MODE;
-    timer_cfg.duty_resolution = LEDC_TIMER_14_BIT;
-    timer_cfg.timer_num       = LEDC_TIMER_1;
-    timer_cfg.freq_hz         = 50;
-    timer_cfg.clk_cfg         = LEDC_AUTO_CLK;
-    if (ledc_timer_config(&timer_cfg) != ESP_OK) {
-        ESP_LOGE(TAG, "LEDC_TIMER_1 init failed");
-        return false;
-    }
+    ResetMotionPowerState();
+    ClearMacro();
+
+    pos_[0] = {LEDC_CHANNEL_1, kHeadYawMinDeg,   kHeadYawMaxDeg,   90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
+    pos_[1] = {LEDC_CHANNEL_2, kHeadPitchMinDeg, kHeadPitchMaxDeg, 90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
+    pos_[2] = {LEDC_CHANNEL_3, kArmMinDeg,       kArmMaxDeg,       90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
+    pos_[3] = {LEDC_CHANNEL_4, kArmMinDeg,       kArmMaxDeg,       90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
+    wheel_l_ch_ = LEDC_CHANNEL_5;
+    wheel_r_ch_ = LEDC_CHANNEL_6;
 
     const gpio_num_t gpios[6] = {
         pins.servo_head_yaw, pins.servo_head_pitch,
@@ -60,7 +132,33 @@ bool MotionEngine::Init(const RobotPinConfig& pins) {
         LEDC_CHANNEL_4, LEDC_CHANNEL_5, LEDC_CHANNEL_6
     };
 
+    bool any_valid = false;
     for (int i = 0; i < 6; ++i) {
+        s_servo_pin_valid[i] = (gpios[i] != GPIO_NUM_NC);
+        if (s_servo_pin_valid[i]) any_valid = true;
+    }
+
+    if (!any_valid) {
+        ESP_LOGW(TAG, "All 6 servo pins are GPIO_NUM_NC; MotionEngine bypassed");
+        return true;
+    }
+
+    ledc_timer_config_t timer_cfg = {};
+    timer_cfg.speed_mode      = LEDC_LOW_SPEED_MODE;
+    timer_cfg.duty_resolution = LEDC_TIMER_14_BIT;
+    timer_cfg.timer_num       = LEDC_TIMER_1;
+    timer_cfg.freq_hz         = 50;
+    timer_cfg.clk_cfg         = LEDC_AUTO_CLK;
+    if (ledc_timer_config(&timer_cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "LEDC_TIMER_1 init failed");
+        return false;
+    }
+
+    for (int i = 0; i < 6; ++i) {
+        if (!s_servo_pin_valid[i]) {
+            ESP_LOGW(TAG, "Servo %d pin is GPIO_NUM_NC, skipped", i + 1);
+            continue;
+        }
         // 先复位引脚复用功能（清除 GPIO 3 默认 JTAG），再绑定 LEDC PWM
         gpio_reset_pin(gpios[i]);
         ledc_channel_config_t ch_cfg = {};
@@ -76,34 +174,32 @@ bool MotionEngine::Init(const RobotPinConfig& pins) {
         }
     }
 
-    pos_[0] = {LEDC_CHANNEL_1, kHeadYawMinDeg,   kHeadYawMaxDeg,   90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
-    pos_[1] = {LEDC_CHANNEL_2, kHeadPitchMinDeg, kHeadPitchMaxDeg, 90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
-    pos_[2] = {LEDC_CHANNEL_3, kArmMinDeg,       kArmMaxDeg,       90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
-    pos_[3] = {LEDC_CHANNEL_4, kArmMinDeg,       kArmMaxDeg,       90.0f, 90.0f, 90.0f, 0, 0, 0, false, false};
-
-    wheel_l_ch_ = LEDC_CHANNEL_5;
-    wheel_r_ch_ = LEDC_CHANNEL_6;
     DetachChannel(wheel_l_ch_);
     DetachChannel(wheel_r_ch_);
     return true;
 }
 
 void MotionEngine::BootCenterStaggered() {
-    // 沿用实测开机防浪涌策略：1~4号逐个归中 90° 后卸力，5/6号保持断电静默
+    ResetMotionPowerState();
+    // 加强开机防浪涌策略：1~4号逐个归中 90°（留足到位时间）后立即卸力并冷却，5/6号保持断电静默
     for (int i = 0; i < 4; ++i) {
+        if (!s_servo_pin_valid[i]) continue;
         WriteAngle(pos_[i].ch, 90.0f);
-        pos_[i].cur_deg = 90.0f;
+        pos_[i].cur_deg    = 90.0f;
         pos_[i].target_deg = 90.0f;
-        vTaskDelay(pdMS_TO_TICKS(180));
+        pos_[i].moving     = false;
+        pos_[i].attached   = false;
+        vTaskDelay(pdMS_TO_TICKS(280));
         DetachChannel(pos_[i].ch);
-        pos_[i].attached = false;
-        vTaskDelay(pdMS_TO_TICKS(60));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
     DetachChannel(wheel_l_ch_);
     DetachChannel(wheel_r_ch_);
+    s_upper_next_allowed_ms = NowMs() + 100;
 }
 
 void MotionEngine::WriteAngle(ledc_channel_t ch, float deg) {
+    if (!IsChannelValid(ch)) return;
     deg = ClampF(deg, 0.0f, 180.0f);
     uint32_t pulse_us = static_cast<uint32_t>(500.0f + (deg / 180.0f) * 2000.0f);
     uint32_t duty = (pulse_us * kPwmMaxDuty) / 20000U;
@@ -112,38 +208,57 @@ void MotionEngine::WriteAngle(ledc_channel_t ch, float deg) {
 }
 
 void MotionEngine::DetachChannel(ledc_channel_t ch) {
+    if (!IsChannelValid(ch)) return;
     ledc_set_duty(LEDC_LOW_SPEED_MODE, ch, 0);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, ch);
 }
 
 void MotionEngine::SetTarget(int idx, float deg, uint32_t duration_ms, uint32_t stagger_ms, int64_t now_ms) {
+    if (idx < 0 || idx >= 4 || !s_servo_pin_valid[idx]) return;
     auto& p = pos_[idx];
     float clamped = ClampF(deg, p.min_deg, p.max_deg);
     if (fabsf(clamped - p.cur_deg) < 0.8f && !p.moving) {
         return;
     }
-    p.start_deg   = p.cur_deg;
-    p.target_deg  = clamped;
-    p.start_ms    = now_ms + static_cast<int64_t>(stagger_ms);
-    p.duration_ms = (duration_ms < 80U) ? 80U : duration_ms;
-    p.moving      = true;
-    p.attached    = true;
+
+    // 若重新指令的正是当前通电中的舵机，先卸力留 20ms 缓冲再重规划，避免反向急刹尖峰
+    if (s_active_upper_idx == idx) {
+        DetachChannel(p.ch);
+        p.attached                 = false;
+        s_servo_release_at_ms[idx] = 0;
+        s_active_upper_idx         = -1;
+        s_upper_next_allowed_ms    = now_ms + 20;
+    }
+
+    p.start_deg                = p.cur_deg;
+    p.target_deg               = clamped;
+    p.start_ms                 = now_ms + static_cast<int64_t>(stagger_ms);
+    p.duration_ms              = (duration_ms < 80U) ? 80U : duration_ms;
+    p.moving                   = true;
+    p.attached                 = false;
+    s_servo_started[idx]       = false;
+    s_servo_release_at_ms[idx] = 0;
+    s_servo_req_order[idx]     = ++s_servo_seq_counter;
+    s_upper_any_busy           = true;
 }
 
 void MotionEngine::MoveHead(float yaw_deg, float pitch_deg, uint32_t duration_ms, int64_t now_ms) {
+    // Tick() 内单槽仲裁会强制同一时刻仅 1 台通电；stagger_ms 用于保证先后顺序
     SetTarget(0, yaw_deg,   duration_ms,  0, now_ms);
-    SetTarget(1, pitch_deg, duration_ms, 25, now_ms);  // 25ms 错峰削平瞬时电流尖峰
+    SetTarget(1, pitch_deg, duration_ms, 10, now_ms);
 }
 
 void MotionEngine::MoveArms(float left_deg, float right_deg, uint32_t duration_ms, int64_t now_ms) {
-    SetTarget(2, left_deg,  duration_ms, 50, now_ms);
-    SetTarget(3, right_deg, duration_ms, 75, now_ms);
+    SetTarget(2, left_deg,  duration_ms, 20, now_ms);
+    SetTarget(3, right_deg, duration_ms, 30, now_ms);
 }
 
 void MotionEngine::MoveAllUpper(float yaw, float pitch, float arm_l, float arm_r,
                                 uint32_t duration_ms, int64_t now_ms) {
-    MoveHead(yaw, pitch, duration_ms, now_ms);
-    MoveArms(arm_l, arm_r, duration_ms, now_ms);
+    // 4 路串行执行，适当收紧单关节时长防止整套动作拖太久
+    uint32_t per_joint_ms = (duration_ms > 320U) ? 300U : duration_ms;
+    MoveHead(yaw, pitch, per_joint_ms, now_ms);
+    MoveArms(arm_l, arm_r, per_joint_ms, now_ms);
 }
 
 int MotionEngine::CalcTrack360Angle(bool is_left, int dir_sign, int speed_offset) const {
@@ -188,6 +303,10 @@ void MotionEngine::StartTrack(TrackMode mode, uint32_t duration_ms, int speed_of
     if (track_stagger_ticks_ > kGearMaxStaggerTick) {
         track_stagger_ticks_ = kGearMaxStaggerTick;
     }
+    // 至少错开 3 个周期(60ms)，避免左右履带同时在起振瞬间叠加电流
+    if (track_stagger_ticks_ < 3 && track_total_ticks_ >= 9) {
+        track_stagger_ticks_ = 3;
+    }
     track_tick_    = 0;
     left_cur_spd_  = 0;
     right_cur_spd_ = 0;
@@ -218,37 +337,85 @@ void MotionEngine::StopTrack() {
 }
 
 void MotionEngine::EmergencyStopAll() {
+    ClearMacro();
     for (int i = 0; i < 4; ++i) {
-        pos_[i].moving = false;
+        pos_[i].moving   = false;
         pos_[i].attached = false;
         DetachChannel(pos_[i].ch);
     }
     StopTrack();
     net_forward_ms_ = 0;
+    ResetMotionPowerState();
+    s_upper_next_allowed_ms = NowMs() + 40;
 }
 
 void MotionEngine::Tick(int64_t now_ms) {
-    // 1. 上半身 1~4 号 S 型缓动插值 + 静止 1.8 秒自动卸力
+    // 1. 上半身 1~4 号严格单机串行调度（同一时刻最多仅 1 台舵机通电）
+    bool any_upper_pending = false;
     for (int i = 0; i < 4; ++i) {
-        auto& p = pos_[i];
-        if (p.moving && now_ms >= p.start_ms) {
+        if (pos_[i].moving) {
+            any_upper_pending = true;
+            break;
+        }
+    }
+
+    if (s_active_upper_idx >= 0) {
+        int idx = s_active_upper_idx;
+        auto& p = pos_[idx];
+        if (p.moving) {
             float t = static_cast<float>(now_ms - p.start_ms) / static_cast<float>(p.duration_ms);
             float e = Smoothstep(t);
             p.cur_deg = p.start_deg + (p.target_deg - p.start_deg) * e;
             WriteAngle(p.ch, p.cur_deg);
             p.last_active_ms = now_ms;
             if (t >= 1.0f) {
-                p.cur_deg = p.target_deg;
-                p.moving  = false;
+                p.cur_deg                  = p.target_deg;
+                p.moving                   = false;
+                s_servo_started[idx]       = false;
+                s_servo_release_at_ms[idx] = now_ms + 60;  // 到位稳 60ms 后立刻卸力
             }
-        } else if (!p.moving && p.attached && (now_ms - p.last_active_ms) > 1800) {
+        } else if (s_servo_release_at_ms[idx] == 0 || now_ms >= s_servo_release_at_ms[idx]) {
+            // 立刻断 PWM 卸力（替代原来的 1.8 秒持续保持），再冷却 50ms 才允许下一台启动
             DetachChannel(p.ch);
-            p.attached = false;
+            p.attached                 = false;
+            s_servo_release_at_ms[idx] = 0;
+            s_active_upper_idx         = -1;
+            s_upper_next_allowed_ms    = now_ms + 50;
+        }
+    } else if (any_upper_pending && now_ms >= s_upper_next_allowed_ms &&
+               (!track_active_ || track_tick_ == 0)) {
+        // 挑出最早排队的那 1 台舵机授予通电权限
+        int best = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (!pos_[i].moving || s_servo_started[i] || now_ms < pos_[i].start_ms) continue;
+            if (best < 0 ||
+                pos_[i].start_ms < pos_[best].start_ms ||
+                (pos_[i].start_ms == pos_[best].start_ms &&
+                 s_servo_req_order[i] < s_servo_req_order[best])) {
+                best = i;
+            }
+        }
+        if (best >= 0) {
+            auto& p = pos_[best];
+            p.start_ms            = now_ms;
+            p.start_deg           = p.cur_deg;
+            p.attached            = true;
+            s_servo_started[best] = true;
+            s_active_upper_idx    = best;
+            WriteAngle(p.ch, p.cur_deg);
+            p.last_active_ms      = now_ms;
         }
     }
 
-    // 2. 底盘 5/6 号 360° 对称错峰软启动
+    s_upper_any_busy = (s_active_upper_idx >= 0 || any_upper_pending);
+
+    // 2. 底盘 5/6 号 360° 错峰软启动 + 软减速停机（未起步前等待上半身卸力冷却）
     if (track_active_) {
+        if (track_tick_ == 0 &&
+            (s_active_upper_idx >= 0 || any_upper_pending || now_ms < s_upper_next_allowed_ms)) {
+            return;
+        }
+
         int dirL = 0, dirR = 0;
         switch (track_mode_) {
             case TrackMode::FORWARD:    dirL =  1; dirR =  1; break;
@@ -258,19 +425,35 @@ void MotionEngine::Tick(int64_t now_ms) {
             default: break;
         }
 
-        int left_end_tick = track_total_ticks_ - track_stagger_ticks_;
-        if (track_tick_ < left_end_tick) {
-            left_cur_spd_ += kGearRampStep;
-            if (left_cur_spd_ > track_speed_target_) left_cur_spd_ = track_speed_target_;
+        const int ramp_step     = (static_cast<int>(kGearRampStep) > 0) ? static_cast<int>(kGearRampStep) : 5;
+        const int left_end_tick = track_total_ticks_ - track_stagger_ticks_;
+
+        if (track_tick_ < left_end_tick && s_servo_pin_valid[4]) {
+            int ticks_left = left_end_tick - track_tick_;
+            int cap = (ticks_left <= 3) ? ((track_speed_target_ * ticks_left) / 4) : track_speed_target_;
+            if (cap < ramp_step) cap = ramp_step;
+            if (left_cur_spd_ < cap) {
+                left_cur_spd_ += ramp_step;
+                if (left_cur_spd_ > cap) left_cur_spd_ = cap;
+            } else if (left_cur_spd_ > cap) {
+                left_cur_spd_ = cap;
+            }
             WriteAngle(wheel_l_ch_, static_cast<float>(CalcTrack360Angle(true, dirL, left_cur_spd_)));
         } else if (left_cur_spd_ > 0) {
             DetachChannel(wheel_l_ch_);
             left_cur_spd_ = 0;
         }
 
-        if (track_tick_ >= track_stagger_ticks_ && track_tick_ < track_total_ticks_) {
-            right_cur_spd_ += kGearRampStep;
-            if (right_cur_spd_ > track_speed_target_) right_cur_spd_ = track_speed_target_;
+        if (track_tick_ >= track_stagger_ticks_ && track_tick_ < track_total_ticks_ && s_servo_pin_valid[5]) {
+            int ticks_left = track_total_ticks_ - track_tick_;
+            int cap = (ticks_left <= 3) ? ((track_speed_target_ * ticks_left) / 4) : track_speed_target_;
+            if (cap < ramp_step) cap = ramp_step;
+            if (right_cur_spd_ < cap) {
+                right_cur_spd_ += ramp_step;
+                if (right_cur_spd_ > cap) right_cur_spd_ = cap;
+            } else if (right_cur_spd_ > cap) {
+                right_cur_spd_ = cap;
+            }
             WriteAngle(wheel_r_ch_, static_cast<float>(CalcTrack360Angle(false, dirR, right_cur_spd_)));
         } else if (right_cur_spd_ > 0) {
             DetachChannel(wheel_r_ch_);
@@ -280,6 +463,7 @@ void MotionEngine::Tick(int64_t now_ms) {
         track_tick_++;
         if (track_tick_ >= track_total_ticks_) {
             StopTrack();
+            s_upper_next_allowed_ms = now_ms + 60;
         }
     }
 }
@@ -421,7 +605,7 @@ void BioRobotController::Loop50Hz() {
             UpdateAmbientAndCare(now, sys_state);
         }
 
-        // 3. 50Hz 舵机缓动与履带软启动步进
+        // 3. 50Hz 舵机单机串行调度与履带软启动步进
         motion_.Tick(now);
 
         // 4. 每 60 秒低频落盘 NVS 长期记忆
@@ -509,42 +693,98 @@ void BioRobotController::PollExternalCommands(int64_t now_ms) {
             case ExtCmd::MCP_ANGLES:
                 last_interact_ms_ = now_ms;
                 if (TryPreempt(Priority::P3_CLOUD_EMOTE, BehaviorId::MCP_MANUAL, 3200, now_ms)) {
-                    motion_.MoveAllUpper(cmd.a, cmd.b, cmd.c, cmd.d, 500, now_ms);
+                    motion_.MoveAllUpper(cmd.a, cmd.b, cmd.c, cmd.d, 300, now_ms);
                 }
                 break;
 
             case ExtCmd::MCP_CHASSIS:
                 last_interact_ms_ = now_ms;
                 if (cmd.a == 0 || cmd.b <= 0) {
-                    motion_.StopTrack();
+                    motion_.EmergencyStopAll();
                 } else if (TryPreempt(Priority::P3_CLOUD_EMOTE, BehaviorId::MCP_MANUAL,
-                                      static_cast<uint32_t>(cmd.b + 400), now_ms)) {
+                                      static_cast<uint32_t>(cmd.b + 500), now_ms)) {
+                    motion_.EmergencyStopAll();
                     motion_.StartTrack(static_cast<TrackMode>(cmd.a),
                                        static_cast<uint32_t>(cmd.b), kGearManualSpeed, false);
                 }
                 break;
 
-            case ExtCmd::MCP_ACTION:
+            case ExtCmd::MCP_ACTION: {
                 last_interact_ms_ = now_ms;
-                if (TryPreempt(Priority::P3_CLOUD_EMOTE, BehaviorId::MCP_MANUAL, 2600, now_ms)) {
+                uint32_t hold_ms = (cmd.a == 5) ? 5000U : 3000U;
+                if (TryPreempt(Priority::P3_CLOUD_EMOTE, BehaviorId::MCP_MANUAL, hold_ms, now_ms)) {
+                    motion_.EmergencyStopAll();
                     switch (cmd.a) {
-                        case 1: motion_.MoveHead(90.0f, kHeadPitchMinDeg, 350, now_ms); break;
-                        case 2: motion_.MoveHead(135.0f, 90.0f, 350, now_ms); break;
-                        case 3: motion_.MoveArms(148.0f, 90.0f, 350, now_ms); break;
-                        case 4: motion_.MoveArms(90.0f, 32.0f, 350, now_ms); break;
-                        case 5: motion_.MoveAllUpper(90.0f, 74.0f, 148.0f, 32.0f, 380, now_ms); break;
+                        case 1: {  // 点头（两次并回正卸力）
+                            const MacroStep steps[] = {
+                                {1, ClampF(108.0f, kHeadPitchMinDeg, kHeadPitchMaxDeg), 240, 30},
+                                {1, ClampF(74.0f,  kHeadPitchMinDeg, kHeadPitchMaxDeg), 260, 30},
+                                {1, ClampF(108.0f, kHeadPitchMinDeg, kHeadPitchMaxDeg), 260, 30},
+                                {1, ClampF(74.0f,  kHeadPitchMinDeg, kHeadPitchMaxDeg), 260, 30},
+                                {1, 90.0f, 240, 0},
+                            };
+                            BeginMacro(steps, 5, now_ms);
+                            break;
+                        }
+                        case 2: {  // 摇头（左右摆动并回正卸力）
+                            const MacroStep steps[] = {
+                                {0, ClampF(55.0f,  kHeadYawMinDeg, kHeadYawMaxDeg), 260, 30},
+                                {0, ClampF(125.0f, kHeadYawMinDeg, kHeadYawMaxDeg), 300, 30},
+                                {0, ClampF(55.0f,  kHeadYawMinDeg, kHeadYawMaxDeg), 300, 30},
+                                {0, ClampF(125.0f, kHeadYawMinDeg, kHeadYawMaxDeg), 300, 30},
+                                {0, 90.0f, 260, 0},
+                            };
+                            BeginMacro(steps, 5, now_ms);
+                            break;
+                        }
+                        case 3: {  // 举左手挥动并回正
+                            const MacroStep steps[] = {
+                                {2, ClampF(148.0f, kArmMinDeg, kArmMaxDeg), 260, 40},
+                                {2, ClampF(112.0f, kArmMinDeg, kArmMaxDeg), 220, 30},
+                                {2, ClampF(148.0f, kArmMinDeg, kArmMaxDeg), 220, 60},
+                                {2, 90.0f, 260, 0},
+                            };
+                            BeginMacro(steps, 4, now_ms);
+                            break;
+                        }
+                        case 4: {  // 举右手挥动并回正
+                            const MacroStep steps[] = {
+                                {3, ClampF(32.0f, kArmMinDeg, kArmMaxDeg), 260, 40},
+                                {3, ClampF(68.0f, kArmMinDeg, kArmMaxDeg), 220, 30},
+                                {3, ClampF(32.0f, kArmMinDeg, kArmMaxDeg), 220, 60},
+                                {3, 90.0f, 260, 0},
+                            };
+                            BeginMacro(steps, 4, now_ms);
+                            break;
+                        }
+                        case 5: {  // 双手欢呼（严格单机交替错峰，电流不叠加）
+                            const MacroStep steps[] = {
+                                {1, ClampF(74.0f,  kHeadPitchMinDeg, kHeadPitchMaxDeg), 220, 20},
+                                {2, ClampF(148.0f, kArmMinDeg, kArmMaxDeg), 240, 20},
+                                {3, ClampF(32.0f,  kArmMinDeg, kArmMaxDeg), 240, 20},
+                                {2, ClampF(112.0f, kArmMinDeg, kArmMaxDeg), 180, 15},
+                                {3, ClampF(68.0f,  kArmMinDeg, kArmMaxDeg), 180, 15},
+                                {2, ClampF(148.0f, kArmMinDeg, kArmMaxDeg), 180, 15},
+                                {3, ClampF(32.0f,  kArmMinDeg, kArmMaxDeg), 180, 40},
+                                {1, 90.0f, 220, 15},
+                                {2, 90.0f, 240, 15},
+                                {3, 90.0f, 240, 0},
+                            };
+                            BeginMacro(steps, 10, now_ms);
+                            break;
+                        }
                         case 6: motion_.StartTrack(TrackMode::FORWARD,    1200, kGearManualSpeed, false); break;
                         case 7: motion_.StartTrack(TrackMode::BACKWARD,   1200, kGearManualSpeed, false); break;
                         case 8: motion_.StartTrack(TrackMode::TURN_LEFT,   600, kGearManualSpeed, false); break;
                         case 9: motion_.StartTrack(TrackMode::TURN_RIGHT,  600, kGearManualSpeed, false); break;
                         case 0:
                         default:
-                            motion_.StopTrack();
-                            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 450, now_ms);
+                            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 300, now_ms);
                             break;
                     }
                 }
                 break;
+            }
 
             default:
                 break;
@@ -610,8 +850,9 @@ void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_st
             touch_wifi_fired_ = true;
             s_touch_armed = false;
             s_touch_low_start_ms = 0;
+            ClearMacro();
             motion_.StopTrack();
-            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 400, now_ms);
+            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 300, now_ms);
             if (bridge_) {
                 bridge_->OnChatMessage("正在进入WiFi配网模式...");
                 bridge_->OnRequestWifiConfig();
@@ -638,7 +879,7 @@ void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_st
                 touch_last_tap_ms_ = now_ms;
                 s_touch_cooldown_until_ms = now_ms + 1200;
                 mem_.mood_score = (mem_.mood_score < 50) ? (mem_.mood_score + 2) : 50;
-                TryPreempt(Priority::P1_PHYSICAL, BehaviorId::TOUCH_PAT, 1600, now_ms);
+                TryPreempt(Priority::P1_PHYSICAL, BehaviorId::TOUCH_PAT, 1800, now_ms);
                 if (bridge_) {
                     bridge_->OnChatMessage("感受到摸头啦~");
                     if (sys_state == SysState::IDLE && mem_.focus_mode == 0) {
@@ -663,7 +904,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
         if (vision_->PollVision(look_target_, vg, now_ms)) {
             if (vg == VisionGesture::HEART || vg == VisionGesture::THUMB_UP) {
                 last_interact_ms_ = now_ms;
-                TryPreempt(Priority::P1_PHYSICAL, BehaviorId::MOOD_HAPPY, 2200, now_ms);
+                TryPreempt(Priority::P1_PHYSICAL, BehaviorId::MOOD_HAPPY, 2400, now_ms);
             } else if (look_target_.active && cur_prio_ >= Priority::P4_AMBIENT_CARE) {
                 // 连续人脸追视：头向右看 yaw 减小，向左看 yaw 增大
                 float yaw   = 90.0f - look_target_.dx * 38.0f;
@@ -704,7 +945,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
             ir_both_start_ms_ = 0;
             ir_cooldown_ms_   = now_ms + 2800;
             last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SHY, 2100, now_ms);
+            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SHY, 2200, now_ms);
             if (bridge_) bridge_->OnChatMessage("哇！离我太近啦~");
         }
         return;
@@ -719,7 +960,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
             ir_cooldown_ms_  = now_ms + 2400;
             ir_l_hold_start_ = 0;
             last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1500, now_ms);
+            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1600, now_ms);
             return;
         }
         ir_l_ts_ = now_ms;
@@ -729,7 +970,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
             ir_cooldown_ms_   = now_ms + 2400;
             ir_l_hold_start_  = 0;
             last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1600, now_ms);
+            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1700, now_ms);
             if (bridge_) bridge_->OnChatMessage("左边有动静");
         }
     } else if (ir_r) {
@@ -740,7 +981,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
             ir_cooldown_ms_  = now_ms + 2400;
             ir_r_hold_start_ = 0;
             last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1500, now_ms);
+            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_SWIPE, 1600, now_ms);
             return;
         }
         ir_r_ts_ = now_ms;
@@ -750,7 +991,7 @@ void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
             ir_cooldown_ms_   = now_ms + 2400;
             ir_r_hold_start_  = 0;
             last_interact_ms_ = now_ms;
-            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1600, now_ms);
+            TryPreempt(Priority::P1_PHYSICAL, BehaviorId::GESTURE_LOOK_SIDE, 1700, now_ms);
             if (bridge_) bridge_->OnChatMessage("右边有动静");
         }
     } else {
@@ -771,30 +1012,31 @@ bool BioRobotController::TryPreempt(Priority prio, BehaviorId behavior, uint32_t
 }
 
 void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
+    ClearMacro();
     cur_behavior_ = behavior;
     switch (behavior) {
         case BehaviorId::IDLE_BREATHE:
-            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 550, now_ms);
+            motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 300, now_ms);
             EmitEmotion(mem_.focus_mode ? EmotionExpr::SLEEPY : EmotionExpr::NEUTRAL, 0.0f);
             break;
 
         case BehaviorId::IDLE_CURIOUS: {
             float dir = (esp_random() & 1U) ? 1.0f : -1.0f;
-            motion_.MoveHead(90.0f - dir * 24.0f, 84.0f, 650, now_ms);
-            motion_.MoveArms(dir < 0 ? 112.0f : 90.0f, dir > 0 ? 68.0f : 90.0f, 600, now_ms);
+            motion_.MoveHead(90.0f - dir * 24.0f, 84.0f, 300, now_ms);
+            motion_.MoveArms(dir < 0 ? 112.0f : 90.0f, dir > 0 ? 68.0f : 90.0f, 300, now_ms);
             EmitEmotion(EmotionExpr::THINKING, dir * 2.4f);
             break;
         }
 
         case BehaviorId::REFLEX_WAKE:
             motion_.MoveHead(90.0f, 78.0f, 220, now_ms);
-            motion_.MoveArms(110.0f, 70.0f, 240, now_ms);
+            motion_.MoveArms(110.0f, 70.0f, 220, now_ms);
             EmitEmotion(EmotionExpr::WINKING, 0.0f);
             break;
 
         case BehaviorId::GESTURE_LOOK_SIDE: {
             float yaw = (look_target_.dx < 0.0f) ? 132.0f : 48.0f;
-            motion_.MoveHead(yaw, 86.0f, 300, now_ms);
+            motion_.MoveHead(yaw, 86.0f, 260, now_ms);
             motion_.StartTrack(look_target_.dx < 0.0f ? TrackMode::TURN_LEFT : TrackMode::TURN_RIGHT,
                                180, kGearMicroSpeed, true);
             EmitEmotion(look_target_.dx < 0.0f ? EmotionExpr::THINKING : EmotionExpr::COOL,
@@ -804,42 +1046,42 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
 
         case BehaviorId::GESTURE_SWIPE: {
             float yaw = (look_target_.dx < 0.0f) ? 138.0f : 42.0f;
-            motion_.MoveHead(yaw, 82.0f, 280, now_ms);
+            motion_.MoveHead(yaw, 82.0f, 250, now_ms);
             motion_.MoveArms(look_target_.dx < 0.0f ? 140.0f : 90.0f,
-                             look_target_.dx > 0.0f ? 40.0f  : 90.0f, 300, now_ms);
+                             look_target_.dx > 0.0f ? 40.0f  : 90.0f, 260, now_ms);
             EmitEmotion(EmotionExpr::HAPPY, look_target_.dx * 3.0f);
             break;
         }
 
         case BehaviorId::GESTURE_SHY:
-            motion_.MoveAllUpper(90.0f, 105.0f, 138.0f, 42.0f, 350, now_ms);
-            motion_.StartTrack(TrackMode::BACKWARD, 180, kGearMicroSpeed, true);  // 微退并自动回位
+            motion_.MoveAllUpper(90.0f, 105.0f, 138.0f, 42.0f, 280, now_ms);
+            motion_.StartTrack(TrackMode::BACKWARD, 180, kGearMicroSpeed, true);  // 上半身完成后微退并自动回位
             EmitEmotion(EmotionExpr::SURPRISED, 0.0f);
             break;
 
         case BehaviorId::TOUCH_PAT:
-            motion_.MoveAllUpper(90.0f, 74.0f, 145.0f, 35.0f, 320, now_ms);
+            motion_.MoveAllUpper(90.0f, 74.0f, 145.0f, 35.0f, 280, now_ms);
             EmitEmotion(EmotionExpr::HAPPY, 0.0f);
             break;
 
         case BehaviorId::TOUCH_PURR:
-            motion_.MoveAllUpper(106.0f, 78.0f, 118.0f, 62.0f, 480, now_ms);
+            motion_.MoveAllUpper(106.0f, 78.0f, 118.0f, 62.0f, 300, now_ms);
             EmitEmotion(EmotionExpr::LOVING, -1.2f);
             break;
 
         case BehaviorId::THINK_MASK:
-            motion_.MoveAllUpper(74.0f, 80.0f, 90.0f, 48.0f, 450, now_ms);
+            motion_.MoveAllUpper(74.0f, 80.0f, 90.0f, 48.0f, 300, now_ms);
             EmitEmotion(EmotionExpr::THINKING, 2.2f);
             break;
 
         case BehaviorId::MOOD_HAPPY:
-            motion_.MoveAllUpper(90.0f, 74.0f, 150.0f, 30.0f, 320, now_ms);
+            motion_.MoveAllUpper(90.0f, 74.0f, 150.0f, 30.0f, 260, now_ms);
             motion_.StartTrack(TrackMode::TURN_LEFT, 160, kGearMicroSpeed, true);
             EmitEmotion(EmotionExpr::HAPPY, 0.0f);
             break;
 
         case BehaviorId::MOOD_SAD:
-            motion_.MoveAllUpper(105.0f, 108.0f, 82.0f, 98.0f, 600, now_ms);
+            motion_.MoveAllUpper(105.0f, 108.0f, 82.0f, 98.0f, 300, now_ms);
             EmitEmotion(EmotionExpr::SAD, 0.0f);
             break;
 
@@ -849,8 +1091,8 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
             break;
 
         case BehaviorId::CARE_STRETCH:
-            // 久坐 90 分钟克制提醒：慢举双臂伸懒腰，不发声打断工作
-            motion_.MoveAllUpper(90.0f, 72.0f, 152.0f, 28.0f, 850, now_ms);
+            // 久坐 90 分钟克制提醒：逐台错峰慢举双臂伸懒腰，不发声打断工作
+            motion_.MoveAllUpper(90.0f, 72.0f, 152.0f, 28.0f, 320, now_ms);
             EmitEmotion(EmotionExpr::WINKING, 0.0f);
             if (bridge_) bridge_->OnChatMessage("久坐啦，起来伸个懒腰喝口水~");
             break;
@@ -861,7 +1103,7 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
             break;
 
         case BehaviorId::IMU_DIZZY:
-            motion_.MoveAllUpper(60.0f, 102.0f, 125.0f, 55.0f, 450, now_ms);
+            motion_.MoveAllUpper(60.0f, 102.0f, 125.0f, 55.0f, 300, now_ms);
             EmitEmotion(EmotionExpr::ANGRY, 2.5f);
             break;
 
@@ -876,6 +1118,27 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
 }
 
 void BioRobotController::UpdateBehaviorPlayback(int64_t now_ms) {
+    // 非阻塞推进 MCP 分步动作宏（每一步都等上一台舵机卸力冷却后再启动）
+    if (s_macro_active) {
+        if (s_macro_waiting_move) {
+            if (!s_upper_any_busy && now_ms >= s_upper_next_allowed_ms) {
+                s_macro_waiting_move = false;
+                s_macro_next_ms      = now_ms + s_macro_steps[s_macro_step_idx].pause_ms;
+                s_macro_step_idx++;
+            }
+        } else if (now_ms >= s_macro_next_ms) {
+            if (s_macro_step_idx < s_macro_step_count) {
+                const auto& st = s_macro_steps[s_macro_step_idx];
+                motion_.SetTarget(st.idx, st.deg, st.dur_ms, 0, now_ms);
+                s_macro_waiting_move = true;
+            } else {
+                ClearMacro();
+                behavior_end_ms_ = now_ms + 80;
+            }
+        }
+        return;
+    }
+
     if (cur_behavior_ != BehaviorId::IDLE_BREATHE && now_ms >= behavior_end_ms_) {
         motion_.ReturnWheelOrigin();
         cur_prio_ = Priority::P4_AMBIENT_CARE;
