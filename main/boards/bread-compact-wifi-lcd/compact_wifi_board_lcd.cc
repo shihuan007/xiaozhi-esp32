@@ -29,6 +29,7 @@
 #include "led/single_led.h"
 #include "bio_robot_core.hpp"
 #include "bmi160_imu_provider.hpp"
+#include "vl53l5cx_vision_provider.hpp"
 
 #define TAG "CompactWifiBoardLCD"
 
@@ -848,12 +849,14 @@ private:
     std::atomic<int>  theme_color_{0};
 };
 
-// ==================== 板级与 BioRobot / BMI160 桥接实现 ====================
+// ==================== 板级与 BioRobot / 共享 I2C (BMI160 + VL53L5CX) 桥接实现 ====================
 class CompactWifiBoardLCD;
 static CompactWifiBoardLCD* g_board_instance = nullptr;
 static GlowMatrixLcdDisplay* g_matrix_display = nullptr;
+static i2c_master_bus_handle_t g_ext_i2c_bus = nullptr;
 static bio_robot::BioRobotController g_bio_robot;
 static bio_robot::Bmi160ImuProvider g_bmi160_imu;
+static bio_robot::Vl53l5cxVisionProvider g_vl53l5cx_vision;
 static std::atomic<bool> g_keep_listening{KEEP_ALWAYS_LISTENING != 0};
 static void TriggerBoardWifiConfig();
 
@@ -1133,7 +1136,7 @@ private:
     }
 
     void InitializeBioRobotAndMcp() {
-        // 编译期全引脚冲突校验：杜绝 6 路舵机 / 3 路传感器 / BMI160 I2C 与屏幕、音频、按键、Flash 撞脚
+        // 编译期全引脚冲突校验：杜绝 6 路舵机 / 3 路传感器 / 共享 I2C 与屏幕、音频、按键、Flash 撞脚
         static_assert(!HasBioPinConflict(),
             "Pin conflict among 6 servos / touch / dual IR / ADC / system pins in config.h!");
         static_assert(!IsPinConflict(static_cast<int>(BIO_EXT_I2C_SDA_GPIO),
@@ -1160,27 +1163,72 @@ private:
 
         g_bio_robot.AttachBridge(&g_bio_bridge);
 
-        // 运行期安全挂载 GY-BMI160（支持未焊接时自动降级，不阻塞启动）
+        // 统一初始化一次共享 I2C 总线（同时挂载紫色 GY-BMI160 与绿色 VL53L5X V2，离线自动降级）
         const int sda = static_cast<int>(BIO_EXT_I2C_SDA_GPIO);
         const int scl = static_cast<int>(BIO_EXT_I2C_SCL_GPIO);
         if (sda != static_cast<int>(GPIO_NUM_NC) && scl != static_cast<int>(GPIO_NUM_NC)) {
             if ((sda >= 33 && sda <= 37) || (scl >= 33 && scl <= 37)) {
-                ESP_LOGW(TAG, "GY-BMI160 uses GPIO 33~37 (reserved for Octal PSRAM on N16R8): SDA=%d SCL=%d", sda, scl);
+                ESP_LOGW(TAG, "Shared I2C uses GPIO 33~37 (reserved for Octal PSRAM on N16R8): SDA=%d SCL=%d", sda, scl);
             }
             if (sda == 19 || sda == 20 || scl == 19 || scl == 20) {
-                ESP_LOGW(TAG, "GY-BMI160 uses GPIO 19/20 (native USB D-/D+): SDA=%d SCL=%d", sda, scl);
+                ESP_LOGW(TAG, "Shared I2C uses GPIO 19/20 (native USB D-/D+): SDA=%d SCL=%d", sda, scl);
             }
-            if (g_bmi160_imu.Init(BIO_EXT_I2C_SDA_GPIO, BIO_EXT_I2C_SCL_GPIO)) {
-                g_bio_robot.AttachImuProvider(&g_bmi160_imu);
-                ESP_LOGI(TAG, "GY-BMI160 IMU online on SDA=GPIO%d, SCL=GPIO%d", sda, scl);
+
+            // 清除 GPIO 39 (MTCK JTAG) 与 GPIO 38 默认复用状态
+            gpio_reset_pin(BIO_EXT_I2C_SDA_GPIO);
+            gpio_reset_pin(BIO_EXT_I2C_SCL_GPIO);
+
+            i2c_master_bus_config_t bus_cfg = {};
+            bus_cfg.i2c_port = BIO_EXT_I2C_PORT;
+            bus_cfg.sda_io_num = BIO_EXT_I2C_SDA_GPIO;
+            bus_cfg.scl_io_num = BIO_EXT_I2C_SCL_GPIO;
+            bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+            bus_cfg.glitch_ignore_cnt = 7;
+            bus_cfg.flags.enable_internal_pullup = true;
+
+            esp_err_t i2c_err = i2c_new_master_bus(&bus_cfg, &g_ext_i2c_bus);
+            if (i2c_err == ESP_OK && g_ext_i2c_bus != nullptr) {
+                bool any_i2c_device_online = false;
+
+                // 1) 挂载紫色 GY-BMI160 (0x68/0x69，独立保持 100kHz 抗干扰速率)
+                if (g_bmi160_imu.InitWithSharedBus(g_ext_i2c_bus, 100000)) {
+                    g_bio_robot.AttachImuProvider(&g_bmi160_imu);
+                    any_i2c_device_online = true;
+                    ESP_LOGI(TAG, "GY-BMI160 IMU online on shared I2C (0x%02X, SDA=GPIO%d, SCL=GPIO%d)",
+                             static_cast<unsigned>(g_bmi160_imu.GetAddress()), sda, scl);
+                } else {
+                    ESP_LOGW(TAG, "GY-BMI160 IMU not detected on shared I2C (shake/fall disabled)");
+                }
+
+                // 2) 挂载绿色 VL53L5X V2 多区 ToF (0x29，400kHz 快速加载 84KB ULD 固件)
+#if defined(BIO_VL53L5CX_ENABLE) && BIO_VL53L5CX_ENABLE
+                bio_robot::Vl53l5cxVisionProvider::TunableParams tof_cfg;
+                tof_cfg.mask_bottom_row = (BIO_VL53L5CX_MASK_BOTTOM_ROW != 0);
+                tof_cfg.flip_horizontal = (BIO_VL53L5CX_FLIP_HORIZONTAL != 0);
+
+                if (g_vl53l5cx_vision.InitWithSharedBus(
+                        g_ext_i2c_bus, BIO_VL53L5CX_I2C_ADDR_7BIT, BIO_EXT_I2C_FREQ_HZ, tof_cfg)) {
+                    g_bio_robot.AttachVisionProvider(&g_vl53l5cx_vision);
+                    any_i2c_device_online = true;
+                    ESP_LOGI(TAG, "VL53L5CX ToF online on shared I2C (0x%02X, hand-follow & avoid active)",
+                             static_cast<unsigned>(BIO_VL53L5CX_I2C_ADDR_7BIT));
+                } else {
+                    ESP_LOGW(TAG, "VL53L5CX ToF not detected on shared I2C (fallback to dual IR only)");
+                }
+#endif
+
+                if (!any_i2c_device_online) {
+                    i2c_del_master_bus(g_ext_i2c_bus);
+                    g_ext_i2c_bus = nullptr;
+                }
             } else {
-                ESP_LOGW(TAG, "GY-BMI160 IMU not detected on SDA=GPIO%d, SCL=GPIO%d (shake/fall disabled)", sda, scl);
+                ESP_LOGE(TAG, "Shared I2C bus init failed on SDA=GPIO%d SCL=GPIO%d: %s",
+                         sda, scl, esp_err_to_name(i2c_err));
+                g_ext_i2c_bus = nullptr;
             }
         } else {
-            ESP_LOGI(TAG, "GY-BMI160 IMU disabled (I2C pins are GPIO_NUM_NC)");
+            ESP_LOGI(TAG, "Shared I2C sensors disabled (I2C pins are GPIO_NUM_NC)");
         }
-        // 后续接入 V2 4 线视觉模块时，仅需在此挂载：
-        // g_bio_robot.AttachVisionProvider(&g_vision_provider);
 
         if (g_bio_robot.Init(pins)) {
             if (g_matrix_display) {
@@ -1263,12 +1311,29 @@ private:
             });
 
         mcp.AddTool("self.bio.get_state",
-            "读取机器人当前的亲密度(bond_level)、心情值(mood_score)与办公免打扰状态(focus_mode)，用于带记忆感对话。",
+            "读取机器人当前的亲密度(bond_level)、心情值(mood_score)、办公免打扰状态(focus_mode)与胸口ToF跟手避障状态(tof_enabled)。",
             PropertyList(),
             [](const PropertyList&) -> ReturnValue {
-                char buf[128];
+                char buf[192];
                 g_bio_robot.BuildStateJson(buf, sizeof(buf));
                 return std::string(buf);
+            });
+
+        mcp.AddTool("self.bio.set_tof_mode",
+            "控制胸口VL53L5CX多区ToF主动凑近手边与动态避障开关。enabled(1=开启, 0=关闭)；"
+            "debug_log(1=串口打印4列距离矩阵用于标定阈值, 0=关闭打印)。",
+            PropertyList({
+                Property("enabled", kPropertyTypeInteger, 1, 0, 1),
+                Property("debug_log", kPropertyTypeInteger, 0, 0, 1)
+            }),
+            [](const PropertyList& properties) -> ReturnValue {
+                bool en = (properties["enabled"].value<int>() != 0);
+                bool dbg = (properties["debug_log"].value<int>() != 0);
+                g_bio_robot.McpDoAction(en ? 10 : 11);
+                g_vl53l5cx_vision.SetDebugPrint(dbg);
+                return std::string(g_vl53l5cx_vision.IsReady()
+                    ? (en ? "胸口ToF跟手与避障已开启" : "胸口ToF跟手与避障已关闭")
+                    : "已更新开关状态（当前未检测到VL53L5CX模块）");
             });
     }
 
