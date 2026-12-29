@@ -30,8 +30,22 @@ static int     s_servo_req_order[4]      = {0, 0, 0, 0};
 static int     s_servo_seq_counter       = 0;
 static int     s_active_upper_idx        = -1;     // 当前唯一通电中的上半身舵机(0~3)，-1=空闲
 static int64_t s_upper_next_allowed_ms   = 0;      // 上一台卸力后的冷却时间窗
-static bool    s_upper_any_busy          = false;  // 供动作宏判断是否已全部完成并卸力
+static bool    s_upper_any_busy          = false;  // 供动作宏与 ToF 判断上半身是否空闲
+static bool    s_track_busy              = false;  // 供 ToF 判断履带当前是否正在运转
 static int8_t  s_single_joint_mask       = -1;     // -1=正常模式；0~3=动作宏单关节放行掩码
+
+// 胸口 VL53L5X V2 多区 ToF 主动凑近手边 & 动态避障状态（不改动 bio_robot_core.hpp 类结构）
+static bool    s_tof_interact_enabled      = true;   // 支持 MCP_ACTION 10(开) / 11(关) 实时切换
+static bool    s_tof_micro_step            = false;  // 标记下一次 StartTrack 为 ToF 专用短微步(160~300ms，不自动倒车回位)
+static float   s_tof_last_dx               = 0.0f;   // 最近一次跟手目标横向偏移 (-1左 ~ +1右)
+static float   s_tof_last_head_yaw         = 90.0f;  // 避免跟手时微抖重复驱动头部舵机
+static int     s_tof_follow_steps          = 0;      // 单轮跟手累计前进微步数（防掉桌保护）
+static int64_t s_tof_step_cooldown_ms      = 0;      // 微步之间的防掉电冷却窗
+static int8_t  s_tof_avoid_dir             = 1;      // 避障推荐转向: -1左转, +1右转
+static bool    s_tof_avoid_is_panic        = false;  // true=极近障碍先微退, false=转向绕开
+static int64_t s_tof_avoid_cooldown_ms     = 0;      // 防杂乱桌面原地反复打转冷却
+static int64_t s_tof_suppress_ir_until_ms  = 0;      // ToF 激活期间短暂屏蔽头部双红外防抢舵机
+static int64_t s_tof_chat_cooldown_ms      = 0;      // 避免频繁刷屏字幕提示
 
 struct MacroStep {
     int8_t   idx;       // 0=头左右, 1=头上下, 2=左手, 3=右手
@@ -83,7 +97,9 @@ static void ResetMotionPowerState() {
     s_active_upper_idx      = -1;
     s_upper_next_allowed_ms = 0;
     s_upper_any_busy        = false;
+    s_track_busy            = false;
     s_single_joint_mask     = -1;
+    s_tof_micro_step        = false;
 }
 
 static void ClearMacro() {
@@ -197,6 +213,7 @@ void MotionEngine::BootCenterStaggered() {
     }
     DetachChannel(wheel_l_ch_);
     DetachChannel(wheel_r_ch_);
+    s_tof_last_head_yaw     = 90.0f;
     s_upper_next_allowed_ms = NowMs() + 100;
 }
 
@@ -276,13 +293,21 @@ int MotionEngine::CalcTrack360Angle(bool is_left, int dir_sign, int speed_offset
 }
 
 void MotionEngine::StartTrack(TrackMode mode, uint32_t duration_ms, int speed_offset, bool auto_return) {
+    const bool is_tof_micro = s_tof_micro_step;
+    s_tof_micro_step = false;
+
     StopTrack();
     if (mode == TrackMode::STOP || duration_ms == 0U) {
         if (!auto_return) net_forward_ms_ = 0;
         return;
     }
 
-    if (auto_return) {
+    if (is_tof_micro) {
+        // 胸口 ToF 凑近手/避障专用短微步（160~300ms），不写入原点回位补偿
+        net_forward_ms_ = 0;
+        if (duration_ms < 160U) duration_ms = 160U;
+        if (duration_ms > 300U) duration_ms = 300U;
+    } else if (auto_return) {
         // Bio-FSM 桌面微步强制单次限幅 <= 250ms，杜绝掉桌风险
         if (duration_ms > 250U) duration_ms = 250U;
         if (duration_ms < 120U) duration_ms = 120U;
@@ -314,6 +339,7 @@ void MotionEngine::StartTrack(TrackMode mode, uint32_t duration_ms, int speed_of
     left_cur_spd_  = 0;
     right_cur_spd_ = 0;
     track_active_  = true;
+    s_track_busy   = true;
 }
 
 void MotionEngine::ReturnWheelOrigin() {
@@ -332,6 +358,7 @@ void MotionEngine::ReturnWheelOrigin() {
 
 void MotionEngine::StopTrack() {
     track_active_  = false;
+    s_track_busy   = false;
     track_mode_    = TrackMode::STOP;
     left_cur_spd_  = 0;
     right_cur_spd_ = 0;
@@ -378,7 +405,7 @@ void MotionEngine::Tick(int64_t now_ms) {
                 s_servo_release_at_ms[idx] = now_ms + 60;  // 到位稳 60ms 后立刻卸力
             }
         } else if (s_servo_release_at_ms[idx] == 0 || now_ms >= s_servo_release_at_ms[idx]) {
-            // 立刻断 PWM 卸力（替代原来的 1.8 秒持续保持），再冷却 50ms 才允许下一台启动
+            // 立刻断 PWM 卸力，再冷却 50ms 才允许下一台启动
             DetachChannel(p.ch);
             p.attached                 = false;
             s_servo_release_at_ms[idx] = 0;
@@ -469,6 +496,7 @@ void MotionEngine::Tick(int64_t now_ms) {
             s_upper_next_allowed_ms = now_ms + 60;
         }
     }
+    s_track_busy = track_active_;
 }
 
 // ============================================================================
@@ -493,13 +521,24 @@ bool BioRobotController::Init(const RobotPinConfig& pins) {
     io.pull_up_en   = GPIO_PULLUP_ENABLE;
     gpio_config(&io);
 
-    // 初始化防粘连触摸与红外消抖状态
-    s_touch_armed             = false;
-    s_touch_low_start_ms      = 0;
-    s_touch_hint_8s_fired     = false;
-    s_touch_cooldown_until_ms = 0;
-    s_ir_l_stable_ticks       = 0;
-    s_ir_r_stable_ticks       = 0;
+    // 初始化防粘连触摸、红外消抖与 ToF 互动状态
+    s_touch_armed              = false;
+    s_touch_low_start_ms       = 0;
+    s_touch_hint_8s_fired      = false;
+    s_touch_cooldown_until_ms  = 0;
+    s_ir_l_stable_ticks        = 0;
+    s_ir_r_stable_ticks        = 0;
+    s_tof_interact_enabled     = true;
+    s_tof_micro_step           = false;
+    s_tof_last_dx              = 0.0f;
+    s_tof_last_head_yaw        = 90.0f;
+    s_tof_follow_steps         = 0;
+    s_tof_step_cooldown_ms     = 0;
+    s_tof_avoid_dir            = 1;
+    s_tof_avoid_is_panic       = false;
+    s_tof_avoid_cooldown_ms    = 0;
+    s_tof_suppress_ir_until_ms = 0;
+    s_tof_chat_cooldown_ms     = 0;
 
     cmd_queue_ = xQueueCreate(16, sizeof(ExtCmd));
     LoadMemoryFromNvs();
@@ -507,7 +546,7 @@ bool BioRobotController::Init(const RobotPinConfig& pins) {
     int64_t now = NowMs();
     last_interact_ms_ = now;
     next_curious_ms_  = now + 180000;  // 首次无声张望 3 分钟后
-    ESP_LOGI(TAG, "V1 BioRobot Core ready (bond=%ld, mood=%ld, focus=%ld)",
+    ESP_LOGI(TAG, "V1+ToF BioRobot Core ready (bond=%ld, mood=%ld, focus=%ld)",
              static_cast<long>(mem_.bond_level),
              static_cast<long>(mem_.mood_score),
              static_cast<long>(mem_.focus_mode));
@@ -567,7 +606,7 @@ void BioRobotController::Loop50Hz() {
         // 1. 消费外部队列指令（云端情绪、电量、MCP 主动控制）
         PollExternalCommands(now);
 
-        // 2. 六轴 IMU 全程 50Hz 采样（保证说话/行走时重力滤波连续，侧翻立即停机）+ 红外视觉轮询
+        // 2. 六轴 IMU 全程 50Hz 采样（保证说话/行走时重力滤波连续，侧翻立即停机）+ ToF/红外视觉轮询
         if (!safety_locked_) {
             bool imu_preempted = false;
             if (imu_) {
@@ -713,6 +752,27 @@ void BioRobotController::PollExternalCommands(int64_t now_ms) {
                 break;
 
             case ExtCmd::MCP_ACTION: {
+                // 10 = 开启胸口 ToF 跟手与避障，11 = 关闭胸口 ToF 跟手与避障（不打断其他非 ToF 动作）
+                if (cmd.a == 10) {
+                    s_tof_interact_enabled = true;
+                    s_tof_follow_steps     = 0;
+                    if (bridge_) bridge_->OnChatMessage("已开启胸口跟手与避障~");
+                    break;
+                }
+                if (cmd.a == 11) {
+                    s_tof_interact_enabled = false;
+                    s_tof_follow_steps     = 0;
+                    if (cur_behavior_ == BehaviorId::TOF_HAND_FOLLOW ||
+                        cur_behavior_ == BehaviorId::TOF_HAND_ARRIVED ||
+                        cur_behavior_ == BehaviorId::TOF_OBSTACLE_AVOID) {
+                        motion_.StopTrack();
+                        cur_prio_ = Priority::P4_AMBIENT_CARE;
+                        EnterBehavior(BehaviorId::IDLE_BREATHE, now_ms);
+                    }
+                    if (bridge_) bridge_->OnChatMessage("已关闭胸口跟手与避障");
+                    break;
+                }
+
                 last_interact_ms_ = now_ms;
                 uint32_t hold_ms = (cmd.a == 5) ? 5000U : 3000U;
                 if (TryPreempt(Priority::P3_CLOUD_EMOTE, BehaviorId::MCP_MANUAL, hold_ms, now_ms)) {
@@ -901,26 +961,146 @@ void BioRobotController::PollTouchWithWifiConfig(int64_t now_ms, SysState sys_st
 }
 
 void BioRobotController::PollSensorsAndVision(int64_t now_ms) {
-    // 1. V2 4 线视觉模块优先通道（插上即无缝接管 LookTarget 与手势）
+    // 仅在有效按住触摸（已武装）期间屏蔽视觉跟手与红外，防摸头时乱跑
+    if (touch_prev_) {
+        s_ir_l_stable_ticks = 0;
+        s_ir_r_stable_ticks = 0;
+        return;
+    }
+
+    // 1. 胸口 VL53L5X V2 多区 ToF / 4 线视觉模块优先通道
     if (vision_) {
         VisionGesture vg = VisionGesture::NONE;
         if (vision_->PollVision(look_target_, vg, now_ms)) {
+            // 1A. 极近障碍物急停避让（<=12.5cm）：P1 优先级，即使在手动移动中也防撞水杯
+            if (vg == VisionGesture::TOF_OBSTACLE_PANIC) {
+                if ((s_tof_interact_enabled && mem_.focus_mode == 0) || s_track_busy) {
+                    if (s_track_busy || now_ms >= s_tof_avoid_cooldown_ms) {
+                        s_tof_avoid_dir         = (look_target_.dx < 0.0f) ? -1 : 1;
+                        s_tof_avoid_is_panic    = true;
+                        s_tof_avoid_cooldown_ms = now_ms + 1600;
+                        s_tof_follow_steps      = 0;
+                        if (TryPreempt(Priority::P1_PHYSICAL, BehaviorId::TOF_OBSTACLE_AVOID, 1200, now_ms)) {
+                            if (bridge_ && now_ms >= s_tof_chat_cooldown_ms) {
+                                s_tof_chat_cooldown_ms = now_ms + 6000;
+                                bridge_->OnChatMessage("前面有东西，先退一下~");
+                            }
+                        }
+                    }
+                }
+                s_tof_suppress_ir_until_ms = now_ms + 600;
+                return;
+            }
+
+            // 1B. 普通障碍物动态绕行（12.5~17.5cm）：向空旷侧差速微步绕开，带冷却防原地打转
+            if (vg == VisionGesture::TOF_OBSTACLE_AVOID) {
+                if (s_tof_interact_enabled && mem_.focus_mode == 0 &&
+                    !s_track_busy && !s_upper_any_busy && now_ms >= s_tof_avoid_cooldown_ms) {
+                    s_tof_avoid_dir         = (look_target_.dx < 0.0f) ? -1 : 1;
+                    s_tof_avoid_is_panic    = false;
+                    s_tof_avoid_cooldown_ms = now_ms + 2200;
+                    s_tof_follow_steps      = 0;
+                    TryPreempt(Priority::P2_VOICE_REFLEX, BehaviorId::TOF_OBSTACLE_AVOID, 1100, now_ms);
+                }
+                s_tof_suppress_ir_until_ms = now_ms + 500;
+                return;
+            }
+
+            // 1C. 胸口 ToF 主动凑近手边（10.5~42cm 发现动态伸手）
+            if (vg == VisionGesture::TOF_HAND_FOLLOW) {
+                if (s_tof_interact_enabled && mem_.focus_mode == 0) {
+                    last_interact_ms_ = now_ms;
+                    if (sitting_start_ms_ == 0) sitting_start_ms_ = now_ms;
+                    s_tof_last_dx = look_target_.dx;
+
+                    if (cur_behavior_ != BehaviorId::TOF_HAND_FOLLOW) {
+                        if (TryPreempt(Priority::P2_VOICE_REFLEX, BehaviorId::TOF_HAND_FOLLOW, 1100, now_ms)) {
+                            s_tof_follow_steps     = 0;
+                            s_tof_step_cooldown_ms = now_ms + 120;
+                        }
+                    } else {
+                        // 持续跟手时延长状态保持窗，避免中途回中打断
+                        behavior_end_ms_ = now_ms + 900;
+                    }
+
+                    // 严格等上一微步与上半身舵机卸力冷却后再发下一步，保护单机防掉电架构
+                    if (cur_behavior_ == BehaviorId::TOF_HAND_FOLLOW &&
+                        !s_track_busy && !s_upper_any_busy && now_ms >= s_tof_step_cooldown_ms) {
+                        const float target_yaw = ClampF(90.0f - look_target_.dx * 30.0f, 55.0f, 125.0f);
+                        if (fabsf(look_target_.dx) > 0.24f) {
+                            // 手在左/右侧：先眼神看向手心 + 履带差速微转对准
+                            if (fabsf(target_yaw - s_tof_last_head_yaw) > 10.0f) {
+                                motion_.MoveHead(target_yaw, 82.0f, 200, now_ms);
+                                s_tof_last_head_yaw = target_yaw;
+                            }
+                            s_tof_micro_step = true;
+                            motion_.StartTrack((look_target_.dx < 0.0f) ? TrackMode::TURN_LEFT : TrackMode::TURN_RIGHT,
+                                               180, kGearMicroSpeed, false);
+                            s_tof_step_cooldown_ms = now_ms + 240;
+                        } else if (s_tof_follow_steps < 8) {
+                            // 手在正前方且未达连续前进上限：缓步微前进凑近
+                            if (fabsf(90.0f - s_tof_last_head_yaw) > 10.0f) {
+                                motion_.MoveHead(90.0f, 80.0f, 180, now_ms);
+                                s_tof_last_head_yaw = 90.0f;
+                            }
+                            s_tof_micro_step = true;
+                            motion_.StartTrack(TrackMode::FORWARD, 220, kGearMicroSpeed, false);
+                            s_tof_follow_steps++;
+                            s_tof_step_cooldown_ms = now_ms + 260;
+                        } else {
+                            // 达连续前进保护步数（防掉桌）：原地开心仰视等待手靠近
+                            if (fabsf(target_yaw - s_tof_last_head_yaw) > 8.0f) {
+                                motion_.MoveHead(target_yaw, 78.0f, 220, now_ms);
+                                s_tof_last_head_yaw = target_yaw;
+                            }
+                            s_tof_step_cooldown_ms = now_ms + 500;
+                        }
+                        if (bridge_) bridge_->OnGazeHintChanged(look_target_.dx * 2.5f);
+                    }
+                }
+                s_tof_suppress_ir_until_ms = now_ms + 500;
+                return;
+            }
+
+            // 1D. 已凑近手边（<=10.5cm）：立刻软停并抬头蹭手撒娇
+            if (vg == VisionGesture::TOF_HAND_ARRIVED) {
+                if (s_tof_interact_enabled && mem_.focus_mode == 0) {
+                    if (s_track_busy) motion_.StopTrack();
+                    s_tof_follow_steps = 0;
+                    last_interact_ms_  = now_ms;
+                    if (cur_behavior_ != BehaviorId::TOF_HAND_ARRIVED) {
+                        if (TryPreempt(Priority::P2_VOICE_REFLEX, BehaviorId::TOF_HAND_ARRIVED, 1800, now_ms)) {
+                            if (bridge_ && now_ms >= s_tof_chat_cooldown_ms) {
+                                s_tof_chat_cooldown_ms = now_ms + 6000;
+                                bridge_->OnChatMessage("蹭蹭你的手~");
+                            }
+                        }
+                    } else {
+                        behavior_end_ms_ = now_ms + 800;
+                    }
+                }
+                s_tof_suppress_ir_until_ms = now_ms + 600;
+                return;
+            }
+
+            // 1E. 兼容未来视觉摄像头手势与连续人脸追视
             if (vg == VisionGesture::HEART || vg == VisionGesture::THUMB_UP) {
                 last_interact_ms_ = now_ms;
                 TryPreempt(Priority::P1_PHYSICAL, BehaviorId::MOOD_HAPPY, 2400, now_ms);
-            } else if (look_target_.active && cur_prio_ >= Priority::P4_AMBIENT_CARE) {
-                // 连续人脸追视：头向右看 yaw 减小，向左看 yaw 增大
+                return;
+            }
+            if (look_target_.active && cur_prio_ >= Priority::P4_AMBIENT_CARE) {
                 float yaw   = 90.0f - look_target_.dx * 38.0f;
                 float pitch = 90.0f - look_target_.dy * 15.0f;
                 motion_.MoveHead(yaw, pitch, 240, now_ms);
                 if (bridge_) bridge_->OnGazeHintChanged(look_target_.dx * 3.0f);
+                return;
             }
-            return;
+            // 若 ToF/视觉当前无有效事件 (NONE 且 !active)，不提前 return，继续放行下方双红外！
         }
     }
 
-    // 仅在有效按住触摸（已武装）期间屏蔽红外防误跑
-    if (touch_prev_) {
+    if (now_ms < s_tof_suppress_ir_until_ms) {
         s_ir_l_stable_ticks = 0;
         s_ir_r_stable_ticks = 0;
         return;
@@ -1019,6 +1199,7 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
     cur_behavior_ = behavior;
     switch (behavior) {
         case BehaviorId::IDLE_BREATHE:
+            s_tof_last_head_yaw = 90.0f;
             motion_.MoveAllUpper(90.0f, 90.0f, 90.0f, 90.0f, 300, now_ms);
             EmitEmotion(mem_.focus_mode ? EmotionExpr::SLEEPY : EmotionExpr::NEUTRAL, 0.0f);
             break;
@@ -1110,6 +1291,39 @@ void BioRobotController::EnterBehavior(BehaviorId behavior, int64_t now_ms) {
             EmitEmotion(EmotionExpr::ANGRY, 2.5f);
             break;
 
+        case BehaviorId::TOF_HAND_FOLLOW: {
+            float yaw = ClampF(90.0f - s_tof_last_dx * 28.0f, 55.0f, 125.0f);
+            s_tof_last_head_yaw = yaw;
+            motion_.MoveHead(yaw, 82.0f, 220, now_ms);
+            EmitEmotion(EmotionExpr::HAPPY, s_tof_last_dx * 2.5f);
+            break;
+        }
+
+        case BehaviorId::TOF_HAND_ARRIVED:
+            motion_.StopTrack();
+            s_tof_last_head_yaw = 90.0f;
+            // 对齐实机极性：pitch=76° 抬头蹭手，双臂微张 122°/58°
+            motion_.MoveAllUpper(90.0f, 76.0f, 122.0f, 58.0f, 260, now_ms);
+            EmitEmotion(EmotionExpr::LOVING, 0.0f);
+            break;
+
+        case BehaviorId::TOF_OBSTACLE_AVOID: {
+            motion_.StopTrack();
+            float yaw = (s_tof_avoid_dir < 0) ? 114.0f : 66.0f;
+            s_tof_last_head_yaw = yaw;
+            motion_.MoveHead(yaw, 96.0f, 200, now_ms);
+            s_tof_micro_step = true;
+            if (s_tof_avoid_is_panic) {
+                motion_.StartTrack(TrackMode::BACKWARD, 220, kGearMicroSpeed, false);
+                EmitEmotion(EmotionExpr::SURPRISED, 0.0f);
+            } else {
+                motion_.StartTrack((s_tof_avoid_dir < 0) ? TrackMode::TURN_LEFT : TrackMode::TURN_RIGHT,
+                                   240, kGearMicroSpeed, false);
+                EmitEmotion(EmotionExpr::THINKING, static_cast<float>(s_tof_avoid_dir) * 2.4f);
+            }
+            break;
+        }
+
         case BehaviorId::MCP_MANUAL:
             break;
 
@@ -1197,10 +1411,11 @@ void BioRobotController::EmitEmotion(EmotionExpr expr, float gaze_x) {
 void BioRobotController::BuildStateJson(char* out_buf, size_t buf_len) const {
     if (!out_buf || buf_len == 0) return;
     std::snprintf(out_buf, buf_len,
-                  "{\"bond_level\":%ld,\"mood_score\":%ld,\"focus_mode\":%s}",
+                  "{\"bond_level\":%ld,\"mood_score\":%ld,\"focus_mode\":%s,\"tof_enabled\":%s}",
                   static_cast<long>(mem_.bond_level),
                   static_cast<long>(mem_.mood_score),
-                  mem_.focus_mode ? "true" : "false");
+                  mem_.focus_mode ? "true" : "false",
+                  s_tof_interact_enabled ? "true" : "false");
 }
 
 void BioRobotController::LoadMemoryFromNvs() {
