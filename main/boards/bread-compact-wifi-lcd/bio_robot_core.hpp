@@ -46,11 +46,11 @@ struct RobotPinConfig {
 };
 
 // ============================================================================
-// 2. 感知抽象层 (PAL) 与 V1 IMU / V2 4 线视觉预留接口
+// 2. 感知抽象层 (PAL) 与 V1 IMU / V2 胸口 ToF 视觉接口
 // ============================================================================
-// 统一注视目标：V1 由双红外写入 {-1, 0, +1}；V2 4 线视觉直接写入连续 [-1.0, +1.0]
+// 统一注视目标：V1 由双红外写入 {-1, 0, +1}；V2 胸口 ToF/视觉写入连续 [-1.0, +1.0]
 struct LookTarget {
-    float dx = 0.0f;       // 负向左看，正向右看
+    float dx = 0.0f;       // 负向左看/左空旷，正向右看/右空旷
     float dy = 0.0f;       // 负向下看，正向上看
     bool active = false;
     int64_t timestamp_ms = 0;
@@ -69,7 +69,11 @@ enum class VisionGesture : uint8_t {
     WAVE,
     THUMB_UP,
     HEART,
-    USER_SMILE
+    USER_SMILE,
+    TOF_HAND_FOLLOW,      // 胸口 VL53L5CX 发现伸手 -> 主动转向并微步凑近
+    TOF_HAND_ARRIVED,     // 胸口 VL53L5CX 已凑近手边 (<=10.5cm) -> 软停抬头蹭手
+    TOF_OBSTACLE_AVOID,   // 胸口 VL53L5CX 发现前方障碍 -> 向空旷侧差速绕开
+    TOF_OBSTACLE_PANIC    // 胸口 VL53L5CX 极近障碍 (<=12.5cm) -> 紧急后退避撞
 };
 
 // V1 可选 6 轴 IMU 插件接口（未焊接时传 nullptr）
@@ -79,7 +83,7 @@ public:
     virtual ImuGesture PollGesture(int64_t now_ms) = 0;
 };
 
-// V2 4 线视觉模块（I2C 协处理器 / USB UVC）插件接口
+// V2 胸口 4 线多区 ToF / 视觉模块插件接口
 class IVisionProvider {
 public:
     virtual ~IVisionProvider() = default;
@@ -126,9 +130,9 @@ public:
 // 3. 5 级优先级、履带模式与长期记忆结构
 // ============================================================================
 enum class Priority : uint8_t {
-    P0_SAFETY       = 0,  // 低压锁舵机 / 侧翻停轮 / 5秒配网复位
-    P1_PHYSICAL     = 1,  // 触摸 / 抱起 / 摇晃 / 双红外手势
-    P2_VOICE_REFLEX = 2,  // 语音唤醒 / 敲桌瞬时抬头
+    P0_SAFETY       = 0,  // 低压锁舵机 / 侧翻停轮 / 10秒配网复位
+    P1_PHYSICAL     = 1,  // 触摸 / 抱起 / 摇晃 / 双红外手势 / ToF 极近防撞
+    P2_VOICE_REFLEX = 2,  // 语音唤醒 / 敲桌瞬时抬头 / ToF 跟手与避障
     P3_CLOUD_EMOTE  = 3,  // 思考遮罩 / 云端情绪动作 / MCP 指令
     P4_AMBIENT_CARE = 4   // 静默呼吸 / 无聊张望 / 久坐无声伸懒腰
 };
@@ -157,6 +161,9 @@ enum class BehaviorId : uint8_t {
     CARE_STRETCH,
     IMU_PICKUP,
     IMU_DIZZY,
+    TOF_HAND_FOLLOW,      // 胸口 ToF 主动凑近手边
+    TOF_HAND_ARRIVED,     // 胸口 ToF 到手边软停蹭手
+    TOF_OBSTACLE_AVOID,   // 胸口 ToF 动态避障绕行
     MCP_MANUAL,
     SAFETY_LOCK
 };
@@ -290,7 +297,7 @@ private:
     SysState last_sys_state_   = SysState::STARTING;
     LookTarget look_target_{};
 
-    // 触摸多态 + 5 秒配网状态
+    // 触摸多态 + 10 秒配网状态
     bool touch_prev_            = false;
     int64_t touch_down_ms_      = 0;
     int64_t touch_last_tap_ms_  = 0;
