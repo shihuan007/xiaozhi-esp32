@@ -663,6 +663,13 @@ elseif(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD)
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_32)
+    list(APPEND SOURCES
+        "boards/bread-compact-wifi-lcd/vl53l5cx/vl53l5cx_api.c"
+        "boards/bread-compact-wifi-lcd/vl53l5cx/platform.c"
+    )
+    list(APPEND INCLUDE_DIRS
+        ${CMAKE_CURRENT_SOURCE_DIR}/boards/bread-compact-wifi-lcd/vl53l5cx
+    )
 elseif(CONFIG_BOARD_TYPE_LILYGO_T_CIRCLE_S3)
     set(BOARD_DIR "lilygo/t-circle-s3")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
