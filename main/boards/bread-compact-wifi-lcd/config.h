@@ -2,6 +2,7 @@
 #define _BOARD_CONFIG_H_
 
 #include <driver/gpio.h>
+#include <driver/i2c_master.h>
 
 #define AUDIO_INPUT_SAMPLE_RATE  16000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
@@ -295,10 +296,18 @@
 #define BIO_IR_LEFT_GPIO        GPIO_NUM_17   // 左侧红外感应（低电平触发，内部上拉，建议3.3V供电）
 #define BIO_IR_RIGHT_GPIO       GPIO_NUM_18   // 右侧红外感应（低电平触发，内部上拉，建议3.3V供电）
 
-// ==================== V1 扩展 GY-BMI160 与 V2 4 线视觉预留引脚（已核对零冲突） ====================
-#define BIO_BATTERY_ADC_GPIO    GPIO_NUM_9    // 仅剩的 ADC1 引脚（留给 2S 电池分压采样）
-#define BIO_EXT_I2C_SDA_GPIO    GPIO_NUM_38   // 共享 I2C SDA（避开 Flash/PSRAM/USB，接 GY-BMI160 SDA）
-#define BIO_EXT_I2C_SCL_GPIO    GPIO_NUM_39   // 共享 I2C SCL（避开 Flash/PSRAM/USB，接 GY-BMI160 SCL）
+// ==================== V1/V2 共享 I2C 总线（GY-BMI160 + 胸口 VL53L5X V2 共用） ====================
+#define BIO_BATTERY_ADC_GPIO         GPIO_NUM_9    // 仅剩的 ADC1 引脚（留给 2S 电池分压采样）
+#define BIO_EXT_I2C_PORT             I2C_NUM_0     // 共享 I2C 控制器（切勿多处重复创建总线）
+#define BIO_EXT_I2C_SDA_GPIO         GPIO_NUM_38   // 共享 I2C SDA（接 GY-BMI160 与 VL53L5X V2 SDA）
+#define BIO_EXT_I2C_SCL_GPIO         GPIO_NUM_39   // 共享 I2C SCL（接 GY-BMI160 与 VL53L5X V2 SCL）
+#define BIO_EXT_I2C_FREQ_HZ          400000        // 400kHz 快速模式（加载 84KB ToF 固件约 1.5s；若线束干扰报错改 100000）
+
+// ==================== V2 胸口绿色 VL53L5X V2 (VL53L5CX) 多区 ToF 配置 ====================
+#define BIO_VL53L5CX_ENABLE          1             // 1=启用胸口多区 ToF 凑近手边与避障；0=禁用
+#define BIO_VL53L5CX_I2C_ADDR_7BIT   0x29          // 默认 7 位 I2C 地址（与 BMI160 0x68/0x69 无冲突）
+#define BIO_VL53L5CX_MASK_BOTTOM_ROW 1             // 1=屏蔽最底行，防止胸口 10cm 高度误照桌面
+#define BIO_VL53L5CX_FLIP_HORIZONTAL 0             // 实测左右追手反向时改为 1
 
 #define LAMP_GPIO               GPIO_NUM_NC   // 保持禁用，避免占用 GPIO 18 右侧红外
 
