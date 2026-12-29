@@ -1,283 +1,342 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <driver/gpio.h>
+#include <memory>
 #include <driver/i2c_master.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include "bio_robot_core.hpp"
 
+extern "C" {
+#include "vl53l5cx/vl53l5cx_api.h"
+}
+
 namespace bio_robot {
 
-// GY-BMI160 零依赖 I2C 驱动（适配 ESP-IDF 5.3+ 原生 i2c_master，支持共享 I2C 总线）
-// 优化：支持外部共享总线句柄（owns_bus_ 防误删）、设备级独立时钟、软复位哑读锁 I2C
-class Bmi160ImuProvider : public IImuProvider {
+// 胸口绿色 VL53L5X V2 (VL53L5CX) 多区 ToF 驱动（共享 ESP-IDF v5 i2c_master 总线）
+// 特性：堆上分配防栈溢出、8192B 独立轮询任务、4x4@15Hz、屏蔽最底行防桌面反射、离线自动降级
+class Vl53l5cxVisionProvider : public IVisionProvider {
 public:
-    ~Bmi160ImuProvider() override {
+    struct TunableParams {
+        int  hand_min_mm       = 105;   // 凑近停止距离（<=10.5cm 软停抬头蹭手）
+        int  hand_max_mm       = 420;   // 伸手有效吸引上限
+        int  hand_drop_mm      = 70;    // 较背景骤减 >70mm 判定为动态伸手
+        int  obstacle_stop_mm  = 175;   // 静止障碍触发避障绕行距离
+        int  obstacle_panic_mm = 125;   // 极近障碍触发紧急后退避撞距离
+        int  confirm_frames    = 3;     // 连续 3 帧 (~200ms) 消抖防误触
+        bool mask_bottom_row   = true;  // 屏蔽最底行，防胸口 10cm 高度误照桌面
+        bool flip_horizontal   = false; // 实测左右追手反向时改为 true
+    };
+
+    Vl53l5cxVisionProvider() = default;
+    ~Vl53l5cxVisionProvider() override {
         Cleanup();
     }
 
-    // 【推荐】共享 I2C 总线初始化入口：与胸口 VL53L5X V2 共用同一个 bus_handle
-    // 注：ESP-IDF i2c_master 支持同总线不同设备独立速率，BMI160 默认保持 100kHz 抗干扰
-    bool InitWithSharedBus(i2c_master_bus_handle_t shared_bus, uint32_t scl_hz = 100000) {
+    bool InitWithSharedBus(i2c_master_bus_handle_t shared_bus,
+                           uint8_t i2c_addr_7bit = 0x29,
+                           uint32_t scl_hz = 400000,
+                           const TunableParams& params = TunableParams{}) {
         Cleanup();
         if (shared_bus == nullptr) {
-            ESP_LOGW(kTag, "Shared I2C bus handle is null, BMI160 disabled");
+            ESP_LOGW(kTag, "Shared I2C bus handle is null, VL53L5CX disabled");
             return false;
         }
+        params_ = params;
 
-        bus_ = shared_bus;
-        owns_bus_ = false;
-        if (!ProbeAndConfigure(scl_hz)) {
-            Cleanup();
-            return false;
-        }
-
-        ESP_LOGI(kTag, "BMI160 ready on shared I2C 0x%02X (%luHz)",
-                 detected_addr_, static_cast<unsigned long>(scl_hz));
-        return true;
-    }
-
-    // 【兼容保留】独立总线初始化入口（自行创建并管理 I2C 总线生命周期）
-    bool Init(gpio_num_t sda_pin, gpio_num_t scl_pin,
-              i2c_port_num_t port = I2C_NUM_0, uint32_t scl_hz = 100000) {
-        Cleanup();
-        if (sda_pin == GPIO_NUM_NC || scl_pin == GPIO_NUM_NC || sda_pin == scl_pin) {
-            ESP_LOGI(kTag, "BMI160 disabled by pin config");
-            return false;
-        }
-
-        // 先复位引脚复用状态（如清除 GPIO 39 的 MTCK JTAG 默认功能）
-        gpio_reset_pin(sda_pin);
-        gpio_reset_pin(scl_pin);
-
-        i2c_master_bus_config_t bus_cfg = {};
-        bus_cfg.i2c_port = port;
-        bus_cfg.sda_io_num = sda_pin;
-        bus_cfg.scl_io_num = scl_pin;
-        bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
-        bus_cfg.glitch_ignore_cnt = 7;
-        bus_cfg.flags.enable_internal_pullup = true;
-
-        if (i2c_new_master_bus(&bus_cfg, &bus_) != ESP_OK) {
-            ESP_LOGW(kTag, "I2C bus init failed on SDA=%d SCL=%d", sda_pin, scl_pin);
-            Cleanup();
-            return false;
-        }
-        owns_bus_ = true;
-
-        if (!ProbeAndConfigure(scl_hz)) {
-            Cleanup();
-            return false;
-        }
-
-        ESP_LOGI(kTag, "BMI160 ready at I2C 0x%02X (SDA=%d, SCL=%d, %luHz)",
-                 detected_addr_, sda_pin, scl_pin, static_cast<unsigned long>(scl_hz));
-        return true;
-    }
-
-    bool IsReady() const { return ready_; }
-    uint16_t GetAddress() const { return detected_addr_; }
-
-    ImuGesture PollGesture(int64_t now_ms) override {
-        if (!ready_) return ImuGesture::NONE;
-
-        // 一次连读 12 字节：0x0C~0x11 为陀螺仪 XYZ，0x12~0x17 为加速度 XYZ
-        uint8_t raw[12] = {};
-        if (!ReadRegs(0x0C, raw, sizeof(raw))) {
-            return ImuGesture::NONE;
-        }
-
-        auto to_i16 = [](uint8_t lo, uint8_t hi) -> int16_t {
-            return static_cast<int16_t>((static_cast<uint16_t>(hi) << 8) | lo);
-        };
-
-        const float gx = static_cast<float>(to_i16(raw[0],  raw[1]))  / 65.6f;
-        const float gy = static_cast<float>(to_i16(raw[2],  raw[3]))  / 65.6f;
-        const float gz = static_cast<float>(to_i16(raw[4],  raw[5]))  / 65.6f;
-        const float ax = static_cast<float>(to_i16(raw[6],  raw[7]))  / 8192.0f;
-        const float ay = static_cast<float>(to_i16(raw[8],  raw[9]))  / 8192.0f;
-        const float az = static_cast<float>(to_i16(raw[10], raw[11])) / 8192.0f;
-
-        // 低通滤波估计重力分量，剥离出瞬态动态加速度
-        if (!lp_inited_) {
-            lp_ax_ = ax; lp_ay_ = ay; lp_az_ = az;
-            lp_inited_ = true;
-            return ImuGesture::NONE;
-        }
-        constexpr float kAlpha = 0.15f;
-        lp_ax_ += (ax - lp_ax_) * kAlpha;
-        lp_ay_ += (ay - lp_ay_) * kAlpha;
-        lp_az_ += (az - lp_az_) * kAlpha;
-
-        const float dyn_x = ax - lp_ax_;
-        const float dyn_y = ay - lp_ay_;
-        const float dyn_z = az - lp_az_;
-        const float acc_mag  = sqrtf(ax * ax + ay * ay + az * az);
-        const float gyro_mag = sqrtf(gx * gx + gy * gy + gz * gz);
-
-        // 1. 侧翻倒地检测（需水平安装模块，倾斜超 ~65° 且持续 1.2 秒）
-        if (fabsf(lp_az_) < 0.42f && acc_mag > 0.72f && acc_mag < 1.28f) {
-            if (tip_start_ms_ == 0) tip_start_ms_ = now_ms;
-            if ((now_ms - tip_start_ms_) >= 1200 && now_ms >= tip_cooldown_ms_) {
-                tip_cooldown_ms_ = now_ms + 3000;
-                return ImuGesture::TIP_OVER;
-            }
-        } else {
-            tip_start_ms_ = 0;
-        }
-
-        if (now_ms < gesture_cooldown_ms_) {
-            return ImuGesture::NONE;
-        }
-
-        // 2. 剧烈摇晃晕眩检测（1.2 秒内累计 4 次高幅冲击或高速甩动）
-        const bool shake_peak = (fabsf(dyn_x) > 1.25f || fabsf(dyn_y) > 1.25f || gyro_mag > 280.0f);
-        if (shake_peak && (now_ms - last_shake_peak_ms_) > 120) {
-            if ((now_ms - shake_window_ms_) > 1200) {
-                shake_window_ms_ = now_ms;
-                shake_count_ = 0;
-            }
-            last_shake_peak_ms_ = now_ms;
-            shake_count_++;
-            if (shake_count_ >= 4) {
-                shake_count_ = 0;
-                gesture_cooldown_ms_ = now_ms + 3500;
-                return ImuGesture::SHAKE_DIZZY;
-            }
-        }
-
-        // 3. 悬空抱起检测（Z 轴失重/超重波动 + 伴随机身姿态转动）
-        if (fabsf(dyn_z) > 0.32f && gyro_mag > 65.0f && fabsf(lp_az_) > 0.45f) {
-            if (pickup_hits_ == 0) pickup_window_ms_ = now_ms;
-            pickup_hits_++;
-            if (pickup_hits_ >= 3 && (now_ms - pickup_window_ms_) <= 400) {
-                pickup_hits_ = 0;
-                gesture_cooldown_ms_ = now_ms + 3000;
-                return ImuGesture::PICK_UP;
-            }
-        } else if (pickup_hits_ > 0 && (now_ms - pickup_window_ms_) > 450) {
-            pickup_hits_ = 0;
-        }
-
-        // 4. 轻敲桌面唤醒（机身水平静止，仅 Z 轴出现干脆的短促敲击尖峰）
-        if (fabsf(lp_az_) > 0.90f && gyro_mag < 35.0f &&
-            fabsf(dyn_z) > 0.28f && fabsf(dyn_x) < 0.25f && fabsf(dyn_y) < 0.25f) {
-            gesture_cooldown_ms_ = now_ms + 1500;
-            return ImuGesture::DESK_TAP;
-        }
-
-        return ImuGesture::NONE;
-    }
-
-private:
-    static constexpr const char* kTag = "BMI160";
-
-    bool ProbeAndConfigure(uint32_t scl_hz) {
-        // 自动探测 0x68 (SA0=GND) 与 0x69 (SA0=VCC)
-        uint16_t found_addr = 0;
-        const uint16_t candidates[2] = {0x68, 0x69};
-        for (uint16_t addr : candidates) {
-            if (i2c_master_probe(bus_, addr, 50) == ESP_OK) {
-                found_addr = addr;
-                break;
-            }
-        }
-        if (found_addr == 0) {
-            ESP_LOGW(kTag, "BMI160 not detected on I2C (0x68/0x69), IMU disabled");
+        // 先轻量探测 0x29：未焊接或接触不良时秒级降级，不拖慢开机
+        if (i2c_master_probe(shared_bus, i2c_addr_7bit, 50) != ESP_OK) {
+            ESP_LOGW(kTag, "VL53L5CX not detected at I2C 0x%02X -> offline fallback", i2c_addr_7bit);
             return false;
         }
 
         i2c_device_config_t dev_cfg = {};
         dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-        dev_cfg.device_address = found_addr;
-        dev_cfg.scl_speed_hz = scl_hz;
-        if (i2c_master_bus_add_device(bus_, &dev_cfg, &dev_) != ESP_OK) {
-            ESP_LOGE(kTag, "BMI160 add device failed");
+        dev_cfg.device_address  = i2c_addr_7bit;
+        dev_cfg.scl_speed_hz    = scl_hz;
+        if (i2c_master_bus_add_device(shared_bus, &dev_cfg, &dev_handle_) != ESP_OK) {
+            ESP_LOGE(kTag, "Failed to attach VL53L5CX (0x%02X) to shared I2C", i2c_addr_7bit);
+            Cleanup();
             return false;
         }
 
-        uint8_t chip_id = 0;
-        if (!ReadRegs(0x00, &chip_id, 1) || chip_id != 0xD1) {
-            ESP_LOGW(kTag, "Unexpected BMI160 CHIP_ID=0x%02X (expect 0xD1)", chip_id);
+        // 大结构体强制放堆上，绝不放栈上
+        dev_     = std::make_unique<VL53L5CX_Configuration>();
+        results_ = std::make_unique<VL53L5CX_ResultsData>();
+        dev_->platform.address = static_cast<uint16_t>(i2c_addr_7bit << 1);
+        dev_->platform.i2c_dev = dev_handle_;
+
+        uint8_t is_alive = 0;
+        uint8_t status = vl53l5cx_is_alive(dev_.get(), &is_alive);
+        if (status != 0 || !is_alive) {
+            ESP_LOGW(kTag, "VL53L5CX alive check failed (status=%u, alive=%u)", status, is_alive);
+            Cleanup();
             return false;
         }
 
-        // 软复位后哑读 0x7F 锁定 I2C，并切入加速度计(±4g, 100Hz)与陀螺仪(±500dps, 100Hz)正常模式
-        if (!WriteReg(0x7E, 0xB6)) {  // Soft Reset
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(50));
-
-        uint8_t dummy = 0;
-        ReadRegs(0x7F, &dummy, 1);
-
-        bool cfg_ok = true;
-        cfg_ok = cfg_ok && WriteReg(0x7E, 0x11);  // ACC Normal Mode
-        vTaskDelay(pdMS_TO_TICKS(10));
-        cfg_ok = cfg_ok && WriteReg(0x7E, 0x15);  // GYR Normal Mode
-        vTaskDelay(pdMS_TO_TICKS(80));
-
-        cfg_ok = cfg_ok && WriteReg(0x40, 0x28);  // ACC_CONF: 100Hz, normal filter
-        cfg_ok = cfg_ok && WriteReg(0x41, 0x05);  // ACC_RANGE: ±4g (8192 LSB/g)
-        cfg_ok = cfg_ok && WriteReg(0x42, 0x28);  // GYR_CONF: 100Hz, normal filter
-        cfg_ok = cfg_ok && WriteReg(0x43, 0x02);  // GYR_RANGE: ±500 dps (65.6 LSB/dps)
-        if (!cfg_ok) {
-            ESP_LOGE(kTag, "BMI160 register config failed");
+        ESP_LOGI(kTag, "VL53L5CX alive at 0x%02X, downloading 84KB ULD firmware (%luHz)...",
+                 i2c_addr_7bit, static_cast<unsigned long>(scl_hz));
+        status = vl53l5cx_init(dev_.get());
+        if (status != 0) {
+            ESP_LOGE(kTag, "vl53l5cx_init failed (status=%u)", status);
+            Cleanup();
             return false;
         }
 
-        detected_addr_ = found_addr;
-        ready_ = true;
+        vl53l5cx_set_resolution(dev_.get(), VL53L5CX_RESOLUTION_4X4);
+        vl53l5cx_set_ranging_frequency_hz(dev_.get(), 15);
+        vl53l5cx_set_ranging_mode(dev_.get(), VL53L5CX_RANGING_MODE_CONTINUOUS);
+        status = vl53l5cx_start_ranging(dev_.get());
+        if (status != 0) {
+            ESP_LOGE(kTag, "vl53l5cx_start_ranging failed (status=%u)", status);
+            Cleanup();
+            return false;
+        }
+
+        ready_   = true;
+        running_ = true;
+        // VL53L5CX ULD 任务栈需 >= 7168 字节，这里分配 8192 防溢出现象
+        if (xTaskCreatePinnedToCore(TaskEntry, "tof_vl53l5cx", 8192, this, 3, &task_handle_, 0) != pdPASS) {
+            ESP_LOGE(kTag, "Failed to create VL53L5CX polling task");
+            Cleanup();
+            return false;
+        }
+
+        ESP_LOGI(kTag, "VL53L5CX 4x4@15Hz online on shared I2C 0x%02X", i2c_addr_7bit);
         return true;
     }
 
+    bool IsReady() const { return ready_; }
+    void SetDebugPrint(bool enable) { debug_print_ = enable; }
+
+    // 供 BioRobotController 50Hz 主循环无阻塞调用 (<5us)
+    // 无有效事件时返回 false，自动放行原有头部双红外
+    bool PollVision(LookTarget& out_target, VisionGesture& out_gesture, int64_t now_ms) override {
+        if (!ready_) {
+            out_gesture = VisionGesture::NONE;
+            return false;
+        }
+
+        Snapshot snap{};
+        portENTER_CRITICAL(&mux_);
+        snap = latest_;
+        portEXIT_CRITICAL(&mux_);
+
+        // 超过 600ms 未刷新或当前无目标/障碍事件 -> 交还双红外处理
+        if (!snap.valid || (now_ms - snap.timestamp_ms) > 600 || snap.gesture == VisionGesture::NONE) {
+            out_gesture = VisionGesture::NONE;
+            return false;
+        }
+
+        out_gesture = snap.gesture;
+        out_target.dy = 0.0f;
+        out_target.active = true;
+        out_target.timestamp_ms = snap.timestamp_ms;
+
+        if (snap.gesture == VisionGesture::TOF_OBSTACLE_AVOID ||
+            snap.gesture == VisionGesture::TOF_OBSTACLE_PANIC) {
+            // 避障事件：dx 传递推荐转向方向 (-1.0 左更空旷, +1.0 右更空旷)
+            out_target.dx = static_cast<float>(snap.avoid_dir);
+        } else {
+            // 跟手事件：dx 传递手掌横向重心 (-1.0 最左 ~ +1.0 最右)
+            out_target.dx = snap.target_x;
+        }
+        return true;
+    }
+
+private:
+    static constexpr const char* kTag = "VL53L5CX";
+
+    struct Snapshot {
+        bool          valid        = false;
+        int64_t       timestamp_ms = 0;
+        VisionGesture gesture      = VisionGesture::NONE;
+        int           min_dist_mm  = 2500;
+        float         target_x     = 0.0f;
+        int8_t        avoid_dir    = 1;
+    };
+
     void Cleanup() {
+        running_ = false;
+        // 等待后台轮询任务安全退出，防止释放堆内存时仍在进行 I2C 通信
+        for (int i = 0; i < 20 && task_handle_ != nullptr; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (ready_ && dev_) {
+            vl53l5cx_stop_ranging(dev_.get());
+        }
         ready_ = false;
-        lp_inited_ = false;
-        detected_addr_ = 0;
-        if (dev_) {
-            i2c_master_bus_rm_device(dev_);
-            dev_ = nullptr;
+        bg_inited_ = false;
+        hand_locked_ = false;
+        hand_lock_frames_ = 0;
+        hand_lost_frames_ = 0;
+        obs_frames_ = 0;
+        dev_.reset();
+        results_.reset();
+        if (dev_handle_) {
+            i2c_master_bus_rm_device(dev_handle_);
+            dev_handle_ = nullptr;
         }
-        if (owns_bus_ && bus_) {
-            i2c_del_master_bus(bus_);
+    }
+
+    static void TaskEntry(void* arg) {
+        auto* self = static_cast<Vl53l5cxVisionProvider*>(arg);
+        self->PollLoop();
+        self->task_handle_ = nullptr;
+        vTaskDelete(nullptr);
+    }
+
+    void PollLoop() {
+        uint32_t frame_cnt = 0;
+        while (running_) {
+            uint8_t data_ready = 0;
+            if (vl53l5cx_check_data_ready(dev_.get(), &data_ready) == 0 && data_ready) {
+                if (vl53l5cx_get_ranging_data(dev_.get(), results_.get()) == 0) {
+                    ProcessFrame4x4(++frame_cnt);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));  // ~15Hz 节拍，给共享总线留出充分空隙给 BMI160
         }
-        bus_ = nullptr;
-        owns_bus_ = false;
     }
 
-    bool WriteReg(uint8_t reg, uint8_t val) {
-        uint8_t buf[2] = {reg, val};
-        return i2c_master_transmit(dev_, buf, sizeof(buf), 50) == ESP_OK;
+    void ProcessFrame4x4(uint32_t frame_cnt) {
+        constexpr int kInvalidDist = 2500;
+        int col_min[4] = {kInvalidDist, kInvalidDist, kInvalidDist, kInvalidDist};
+        const int max_row = params_.mask_bottom_row ? 3 : 4;
+
+        for (int r = 0; r < max_row; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                const int idx = r * 4 + c;
+                const uint8_t nb = results_->nb_target_detected[idx];
+                const uint8_t st = results_->target_status[idx];
+                const int d = static_cast<int>(results_->distance_mm[idx]);
+                // ST ULD 有效测距状态码: 5 (100% valid), 9 (valid), 6 (marginal/wrap)
+                if (nb > 0 && (st == 5 || st == 9 || st == 6) && d > 20 && d < 2000) {
+                    const int col = params_.flip_horizontal ? (3 - c) : c;
+                    if (d < col_min[col]) col_min[col] = d;
+                }
+            }
+        }
+
+        // 1. 初始化/慢速更新 4 列背景基线（锁定人手期间冻结背景，防手停久被吸收）
+        if (!bg_inited_) {
+            for (int c = 0; c < 4; ++c) col_bg_[c] = static_cast<float>(col_min[c]);
+            bg_inited_ = true;
+        } else if (!hand_locked_) {
+            for (int c = 0; c < 4; ++c) {
+                col_bg_[c] = col_bg_[c] * 0.94f + static_cast<float>(col_min[c]) * 0.06f;
+            }
+        }
+
+        // 2. 区分“动态伸过来的手”（宽度 1~2 列且深度骤减）与“静止宽大障碍物”
+        int drop_cols = 0;
+        int near_cols = 0;
+        int min_dist  = kInvalidDist;
+        float weighted_x = 0.0f;
+        float weight_sum = 0.0f;
+        static constexpr float kColX[4] = {-0.75f, -0.25f, 0.25f, 0.75f};
+
+        for (int c = 0; c < 4; ++c) {
+            if (col_min[c] < min_dist) min_dist = col_min[c];
+            if (col_min[c] < params_.obstacle_stop_mm + 45) near_cols++;
+
+            bool is_hand_col = false;
+            if (col_min[c] >= 55 && col_min[c] <= params_.hand_max_mm) {
+                if (hand_locked_) {
+                    is_hand_col = true;
+                } else if ((col_bg_[c] - static_cast<float>(col_min[c])) >=
+                           static_cast<float>(params_.hand_drop_mm)) {
+                    is_hand_col = true;
+                }
+            }
+            if (is_hand_col) {
+                drop_cols++;
+                const float w = 1000.0f / static_cast<float>(std::max(col_min[c], 55));
+                weighted_x += kColX[c] * w;
+                weight_sum += w;
+            }
+        }
+
+        // 3. 消抖状态判定
+        const bool hand_candidate = (drop_cols >= 1 && drop_cols <= 2 && min_dist <= params_.hand_max_mm);
+        if (hand_candidate) {
+            hand_lost_frames_ = 0;
+            if (++hand_lock_frames_ >= params_.confirm_frames) {
+                hand_locked_ = true;
+            }
+        } else {
+            hand_lock_frames_ = 0;
+            if (hand_locked_ && ++hand_lost_frames_ >= 6) {
+                hand_locked_ = false;
+                hand_lost_frames_ = 0;
+            }
+        }
+
+        const bool obs_candidate = (!hand_locked_) &&
+                                   ((min_dist <= params_.obstacle_stop_mm) ||
+                                    (near_cols >= 3 && min_dist <= params_.obstacle_stop_mm + 45));
+        if (obs_candidate) {
+            if (obs_frames_ < 10) obs_frames_++;
+        } else {
+            obs_frames_ = 0;
+        }
+
+        const int left_clearance  = (col_min[0] + col_min[1]) / 2;
+        const int right_clearance = (col_min[2] + col_min[3]) / 2;
+
+        Snapshot snap{};
+        snap.valid        = true;
+        snap.timestamp_ms = esp_timer_get_time() / 1000LL;
+        snap.min_dist_mm  = min_dist;
+        snap.target_x     = (weight_sum > 0.0f) ? (weighted_x / weight_sum) : 0.0f;
+        snap.avoid_dir    = (left_clearance >= right_clearance) ? -1 : 1;
+
+        if (hand_locked_) {
+            snap.gesture = (min_dist <= params_.hand_min_mm)
+                               ? VisionGesture::TOF_HAND_ARRIVED
+                               : VisionGesture::TOF_HAND_FOLLOW;
+        } else if (obs_frames_ >= params_.confirm_frames) {
+            snap.gesture = (min_dist <= params_.obstacle_panic_mm)
+                               ? VisionGesture::TOF_OBSTACLE_PANIC
+                               : VisionGesture::TOF_OBSTACLE_AVOID;
+        } else {
+            snap.gesture = VisionGesture::NONE;
+        }
+
+        portENTER_CRITICAL(&mux_);
+        latest_ = snap;
+        portEXIT_CRITICAL(&mux_);
+
+        if (debug_print_ && (frame_cnt % 5 == 0)) {
+            ESP_LOGI(kTag, "cols=[%4d,%4d,%4d,%4d] min=%d g=%d x=%.2f",
+                     col_min[0], col_min[1], col_min[2], col_min[3],
+                     snap.min_dist_mm, static_cast<int>(snap.gesture), snap.target_x);
+        }
     }
 
-    bool ReadRegs(uint8_t reg, uint8_t* out, size_t len) {
-        return i2c_master_transmit_receive(dev_, &reg, 1, out, len, 50) == ESP_OK;
-    }
+    i2c_master_dev_handle_t dev_handle_ = nullptr;
+    std::unique_ptr<VL53L5CX_Configuration> dev_;
+    std::unique_ptr<VL53L5CX_ResultsData> results_;
+    TaskHandle_t volatile task_handle_ = nullptr;
+    portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
 
-    i2c_master_bus_handle_t bus_ = nullptr;
-    i2c_master_dev_handle_t dev_ = nullptr;
-    bool     owns_bus_      = false;
-    bool     ready_         = false;
-    uint16_t detected_addr_ = 0;
+    TunableParams params_{};
+    Snapshot latest_{};
+    bool ready_ = false;
+    volatile bool running_ = false;
+    bool debug_print_ = false;
 
-    bool  lp_inited_ = false;
-    float lp_ax_ = 0.0f;
-    float lp_ay_ = 0.0f;
-    float lp_az_ = 1.0f;
-
-    int64_t tip_start_ms_        = 0;
-    int64_t tip_cooldown_ms_     = 0;
-    int64_t gesture_cooldown_ms_ = 0;
-    int64_t shake_window_ms_     = 0;
-    int64_t last_shake_peak_ms_  = 0;
-    int     shake_count_         = 0;
-    int64_t pickup_window_ms_    = 0;
-    int     pickup_hits_         = 0;
+    float col_bg_[4] = {1200.0f, 1200.0f, 1200.0f, 1200.0f};
+    bool bg_inited_ = false;
+    int hand_lock_frames_ = 0;
+    int hand_lost_frames_ = 0;
+    int obs_frames_ = 0;
+    bool hand_locked_ = false;
 };
 
 }  // namespace bio_robot
